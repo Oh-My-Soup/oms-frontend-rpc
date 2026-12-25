@@ -1,6 +1,6 @@
 //! Session, tree, compaction, shake, and handoff operations for [`InMemoryRpcHost`].
 
-use oms_contracts::{CompactionStrategy, LeaseEpoch};
+use oms_contracts::{CompactionMode, LeaseEpoch};
 use serde_json::{Value, json};
 
 use super::{
@@ -28,7 +28,7 @@ impl InMemoryRpcHost {
         let mut state = self.lock();
         let sid = resolve_session_id(&state, params.session_id);
         let session = get_session_mut(&mut state, sid)?;
-        let strategy = params.strategy.unwrap_or(CompactionStrategy::Soft);
+        let strategy = params.strategy.unwrap_or(CompactionMode::Soft);
         let tokens_before = session.estimated_tokens();
         let summary = format!(
             "compacted {} entries via {}",

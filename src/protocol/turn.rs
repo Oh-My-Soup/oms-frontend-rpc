@@ -1,7 +1,7 @@
 //! Protocol control (`rpc.*`) and turn control (`prompt`, `steer`, `follow_up`, `abort`, `retry`,
 //! `compact`, `shake`, `handoff`) DTOs for the headless JSON-line RPC frontend.
 
-use oms_contracts::{BlobRef, CompactionStrategy, ProviderFinishReason, RunId, SessionId, TurnId};
+use oms_contracts::{BlobRef, CompactionMode, ProviderFinishReason, RunId, SessionId, TurnId};
 use serde::{Deserialize, Serialize};
 
 /// Behavior requested when submitting `prompt` while a turn is already active on the session.
@@ -256,9 +256,9 @@ pub struct CompactParams {
     /// Target session (`None` uses the active session).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
-    /// Compaction strategy (`oms_contracts::CompactionStrategy`).
+    /// Compaction mode (`oms_contracts::CompactionMode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub strategy: Option<CompactionStrategy>,
+    pub strategy: Option<CompactionMode>,
     /// Optional custom instructions guiding summarization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_instructions: Option<String>,
@@ -269,8 +269,8 @@ pub struct CompactParams {
 pub struct CompactResult {
     /// Compacted session identifier.
     pub session_id: SessionId,
-    /// Strategy actually executed.
-    pub strategy: CompactionStrategy,
+    /// Compaction mode actually executed.
+    pub strategy: CompactionMode,
     /// Optional compaction summary text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,

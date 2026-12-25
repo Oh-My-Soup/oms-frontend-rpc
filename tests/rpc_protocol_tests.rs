@@ -11,12 +11,11 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
-    BranchId, CapabilityEpoch, CapabilitySpec, CompactionStrategy, ContentDigest,
-    EffectLifecycleState, EffortPolicy, EngineEvent, ExecutionContextScope, FsConstraints,
-    HostUiRequest, LeaseEpoch, LogicalCallId, ModelPresetName, ModelRole, PolicyEpoch,
-    ProviderFinishReason, ResourceHandleId, RunId, SecretHandleId, SessionId, SessionNoteId,
-    SpeculationClass, ThinkingEffort, ToolOutcome, ToolOutput, ToolProgressUpdate, ToolResultBlock,
-    TurnId,
+    BranchId, CapabilityEpoch, CapabilitySpec, CompactionMode, ContentDigest, EffectLifecycleState,
+    EffortPolicy, EngineEvent, ExecutionContextScope, FsConstraints, HostUiRequest, LeaseEpoch,
+    LogicalCallId, ModelPresetName, ModelRole, PolicyEpoch, ProviderFinishReason, ResourceHandleId,
+    RunId, SecretHandleId, SessionId, SessionNoteId, SpeculationClass, ThinkingEffort, ToolOutcome,
+    ToolOutput, ToolProgressUpdate, ToolResultBlock, TurnId,
 };
 use oms_frontend_rpc::{
     AuthLoginParams, AuthRotateParams, AuthStatusParams, CompactParams, ConfigGetParams,
@@ -384,13 +383,26 @@ async fn turn_control_commands_execute_full_lifecycle_and_stream_ordered_events(
             "compact",
             &CompactParams {
                 session_id: Some(SessionId::initial()),
-                strategy: Some(CompactionStrategy::Soft),
+                strategy: Some(CompactionMode::Soft),
                 custom_instructions: Some("preserve decisions".to_owned()),
             },
         )
         .await;
     assert!(compact_resp.ok);
     assert_eq!(compact_resp.result.unwrap()["strategy"], "soft");
+
+    let (remote_compact_resp, _) = client
+        .call(
+            "compact",
+            &CompactParams {
+                session_id: Some(SessionId::initial()),
+                strategy: Some(CompactionMode::Remote),
+                custom_instructions: None,
+            },
+        )
+        .await;
+    assert!(remote_compact_resp.ok);
+    assert_eq!(remote_compact_resp.result.unwrap()["strategy"], "remote");
 
     let (shake_resp, _) = client
         .call(

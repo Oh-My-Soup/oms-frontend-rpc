@@ -12,7 +12,7 @@ use std::{
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
-    BranchId, CapabilityEpoch, CapabilitySpec, CompactionStrategy, ContentDigest,
+    BranchId, CapabilityEpoch, CapabilitySpec, CompactionMode, ContentDigest,
     ExecutionContextScope, FsConstraints, LeaseEpoch, LogicalCallId, PolicyEpoch,
     ProviderFinishReason, ResourceHandleId, RunId, SecretHandleId, SessionId, SessionNoteId,
     SpeculationClass, TurnId,
@@ -1306,7 +1306,7 @@ impl RpcRuntimeHost for BlockingCompactHost {
         self.release.notified().await;
         Ok(CompactResult {
             session_id: params.session_id.unwrap_or_else(SessionId::initial),
-            strategy: params.strategy.unwrap_or(CompactionStrategy::Soft),
+            strategy: params.strategy.unwrap_or(CompactionMode::Soft),
             summary: None,
             tokens_before: 10,
             tokens_after: 5,
@@ -1397,7 +1397,7 @@ async fn in_memory_host_and_permission_gate_use_injected_oms_sdk_fixed_clock() {
         .await;
     assert!(note_added.ok);
     assert_eq!(
-        note_added.result.unwrap()["note"]["created_at_ms"],
+        note_added.result.unwrap()["note"]["created_at_unix_ms"],
         1_725_000_005_000_u64
     );
 
