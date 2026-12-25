@@ -1,0 +1,624 @@
+//! Bounded newline-delimited JSON framing (`CS-37`), outbound secret redaction (`CS-56`),
+//! event filtering, and serialized async stream writing.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use async_trait::async_trait;
+use oms_contracts::{RunId, SessionId, TurnId};
+use oms_security_runtime::StreamingLiteralRedactor;
+use serde_json::Value;
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, oneshot},
+};
+
+use crate::{
+    bridge::ReverseRpcTransport,
+    error::{MAX_EVENT_FILTER_NAMES, RpcError, RpcErrorBody, RpcErrorCode},
+    protocol::{
+        ErrorEvent, RpcEvent, RpcEventPayload, RpcFrame, RpcRequest, RpcResponse, TextDeltaEvent,
+        ThinkingDeltaEvent,
+    },
+    redaction::RpcSecretRedactor,
+    security::RpcEventEmitter,
+};
+
+/// Result of reading one physical line from the inbound RPC stream.
+#[derive(Debug, PartialEq)]
+pub(super) enum InboundLine {
+    /// Valid UTF-8 line within `max_line_bytes`.
+    Line(String),
+    /// Oversized or non-UTF-8 line; subsequent lines remain readable.
+    Rejected(RpcError),
+    /// Stream reached clean EOF.
+    EndOfInput,
+}
+
+/// Read one newline-delimited frame without ever buffering more than `max_bytes` in memory (`CS-37`).
+pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<InboundLine, RpcError> {
+    let mut line = Vec::new();
+    let mut size = 0usize;
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|error| RpcError::Io(error.to_string()))?;
+        if available.is_empty() {
+            break;
+        }
+        let newline_pos = available.iter().position(|&byte| byte == b'\n');
+        let take = newline_pos.map_or(available.len(), |pos| pos.saturating_add(1));
+        size = size.saturating_add(take);
+        if size > max_bytes {
+            line.clear();
+        } else if let Some(slice) = available.get(..take) {
+            line.extend_from_slice(slice);
+        }
+        reader.consume(take);
+        if newline_pos.is_some() {
+            break;
+        }
+    }
+
+    if size == 0 {
+        return Ok(InboundLine::EndOfInput);
+    }
+    if size > max_bytes {
+        return Ok(InboundLine::Rejected(RpcError::FrameTooLarge {
+            size,
+            max: max_bytes,
+        }));
+    }
+    match String::from_utf8(line) {
+        Ok(text) => Ok(InboundLine::Line(text)),
+        Err(error) => Ok(InboundLine::Rejected(RpcError::ParseError(format!(
+            "non-UTF-8 JSON-line frame: {error}"
+        )))),
+    }
+}
+
+/// Parse one trimmed inbound JSON-line into a typed [`RpcFrame`].
+///
+/// Rejects unknown frame types, non-object JSON, and invalid envelopes fail-closed (`CS-34`).
+pub(super) fn parse_inbound_frame(trimmed: &str) -> Result<RpcFrame, Box<RpcResponse>> {
+    match serde_json::from_str::<RpcFrame>(trimmed) {
+        Ok(frame) => Ok(frame),
+        Err(parse_err) => {
+            let Ok(raw_value) = serde_json::from_str::<Value>(trimmed) else {
+                return Err(Box::new(RpcResponse::err(
+                    None,
+                    "parse",
+                    RpcErrorBody::new(
+                        RpcErrorCode::ParseError,
+                        format!("invalid JSON frame: {parse_err}"),
+                    ),
+                )));
+            };
+            let id = raw_value
+                .get("id")
+                .and_then(|raw_id| serde_json::from_value(raw_id.clone()).ok());
+            let method = raw_value
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            Err(Box::new(RpcResponse::err(
+                id,
+                method,
+                RpcErrorBody::new(
+                    RpcErrorCode::InvalidRequest,
+                    format!("invalid RPC frame: {parse_err}"),
+                ),
+            )))
+        }
+    }
+}
+
+/// Serialized async writer task draining queued JSON-line frames until shutdown.
+pub(super) async fn write_lines_loop<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut queue: mpsc::Receiver<String>,
+    mut stop_signal: oneshot::Receiver<()>,
+) -> Result<(), RpcError> {
+    let mut open = true;
+    loop {
+        let next_line = tokio::select! {
+            biased;
+            _ = &mut stop_signal, if open => {
+                open = false;
+                queue.close();
+                continue;
+            }
+            item = queue.recv() => item,
+        };
+        let Some(line) = next_line else {
+            return Ok(());
+        };
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|error| RpcError::Io(error.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|error| RpcError::Io(error.to_string()))?;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DeltaStreamKind {
+    Text,
+    Thinking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DeltaStreamKey {
+    session_id: Option<SessionId>,
+    turn_id: TurnId,
+    kind: DeltaStreamKind,
+}
+
+struct ActiveDeltaStream {
+    redactor: StreamingLiteralRedactor,
+    run_id: Option<RunId>,
+    utf8_tail: Vec<u8>,
+}
+
+/// Shared outbound wire sink applying secret redaction (`CS-56`), streaming delta redaction,
+/// event filtering, monotonic sequencing (`CS-36`), and line-size enforcement (`CS-37`).
+pub(super) struct OutboundWire {
+    tx: mpsc::Sender<String>,
+    redactor: RpcSecretRedactor,
+    max_line_bytes: usize,
+    event_seq: AtomicU64,
+    event_filter: Mutex<Option<BTreeSet<String>>>,
+    delta_streams: Mutex<BTreeMap<DeltaStreamKey, ActiveDeltaStream>>,
+}
+
+impl OutboundWire {
+    pub(super) fn new(
+        tx: mpsc::Sender<String>,
+        redactor: RpcSecretRedactor,
+        max_line_bytes: usize,
+    ) -> Self {
+        Self {
+            tx,
+            redactor,
+            max_line_bytes,
+            event_seq: AtomicU64::new(1),
+            event_filter: Mutex::new(None),
+            delta_streams: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub(super) async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
+    /// Flush any held-back streaming delta buffers on clean shutdown so trailing non-secret text
+    /// is never silently dropped if a turn ended without emitting `turn.end`.
+    pub(super) async fn flush_all_deltas(&self) {
+        let keys: Vec<(Option<SessionId>, TurnId)> = {
+            let streams = self.lock_deltas();
+            let mut seen = BTreeSet::new();
+            for key in streams.keys() {
+                seen.insert((key.session_id, key.turn_id));
+            }
+            seen.into_iter().collect()
+        };
+        for (session_id, turn_id) in keys {
+            if self.flush_turn_deltas(session_id, turn_id).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Update the active event allowlist (`rpc.event_filter`), bounding list length (`CS-37`).
+    pub(super) fn set_event_filter(
+        &self,
+        events: Option<Vec<String>>,
+    ) -> Result<Option<Vec<String>>, RpcError> {
+        let normalized = match events {
+            None => None,
+            Some(list) => {
+                if list.len() > MAX_EVENT_FILTER_NAMES {
+                    return Err(RpcError::limit_exceeded(format!(
+                        "event filter length {} exceeds maximum {MAX_EVENT_FILTER_NAMES}",
+                        list.len()
+                    )));
+                }
+                let mut set = BTreeSet::new();
+                for name in list {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() || trimmed.len() > 64 {
+                        return Err(RpcError::invalid_params(format!(
+                            "invalid event filter name `{name}`"
+                        )));
+                    }
+                    set.insert(trimmed.to_owned());
+                }
+                Some(set)
+            }
+        };
+        let mut guard = self.lock_filter();
+        (*guard).clone_from(&normalized);
+        Ok(normalized.map(|set| set.into_iter().collect()))
+    }
+
+    /// Send a redacted [`RpcResponse`] enforcing `max_line_bytes`.
+    pub(super) async fn send_response(&self, response: RpcResponse) -> Result<(), RpcError> {
+        let fallback_id = response.id.clone();
+        let fallback_method = response.method.clone();
+        let frame = RpcFrame::Response(response);
+        match self.encode_redacted_line(&frame) {
+            Ok(line) => self.enqueue_line(line).await,
+            Err(RpcError::FrameTooLarge { size, max }) => {
+                let overflow = RpcFrame::Response(RpcResponse::err(
+                    fallback_id,
+                    fallback_method,
+                    RpcErrorBody::new(
+                        RpcErrorCode::FrameTooLarge,
+                        format!(
+                            "outbound RPC response exceeded maximum line size ({size} > {max} bytes)"
+                        ),
+                    ),
+                ));
+                let fallback_line = self.encode_redacted_line(&overflow)?;
+                self.enqueue_line(fallback_line).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Emit a sequenced, filtered, redacted [`RpcEventPayload`].
+    pub(super) async fn send_event(
+        &self,
+        session_id: Option<SessionId>,
+        payload: RpcEventPayload,
+    ) -> Result<(), RpcError> {
+        // Handle streaming delta holdback and terminal turn flushing for chunk-split secrets.
+        match payload {
+            RpcEventPayload::TextDelta(delta) => {
+                if let Some(safe_text) = self.filter_delta_chunk(
+                    session_id,
+                    delta.turn_id,
+                    None,
+                    DeltaStreamKind::Text,
+                    &delta.delta,
+                ) {
+                    if !safe_text.is_empty() {
+                        self.send_single_event(
+                            session_id,
+                            RpcEventPayload::TextDelta(TextDeltaEvent {
+                                turn_id: delta.turn_id,
+                                delta: safe_text,
+                            }),
+                        )
+                        .await?;
+                    }
+                }
+                return Ok(());
+            }
+            RpcEventPayload::ThinkingDelta(delta) => {
+                if let Some(safe_text) = self.filter_delta_chunk(
+                    session_id,
+                    delta.turn_id,
+                    Some(delta.run_id),
+                    DeltaStreamKind::Thinking,
+                    &delta.delta,
+                ) {
+                    if !safe_text.is_empty() {
+                        self.send_single_event(
+                            session_id,
+                            RpcEventPayload::ThinkingDelta(ThinkingDeltaEvent {
+                                run_id: delta.run_id,
+                                turn_id: delta.turn_id,
+                                delta: safe_text,
+                            }),
+                        )
+                        .await?;
+                    }
+                }
+                return Ok(());
+            }
+            RpcEventPayload::TurnEnd(ref end) => {
+                self.flush_turn_deltas(session_id, end.turn_id).await?;
+            }
+            RpcEventPayload::Error(ref err) => {
+                if let Some(turn_id) = err.turn_id {
+                    self.flush_turn_deltas(session_id, turn_id).await?;
+                }
+            }
+            RpcEventPayload::SessionReady(_)
+            | RpcEventPayload::TurnStart(_)
+            | RpcEventPayload::ToolStart(_)
+            | RpcEventPayload::ToolProgress(_)
+            | RpcEventPayload::ToolEnd(_)
+            | RpcEventPayload::SubagentEvent(_)
+            | RpcEventPayload::PermissionRequest(_)
+            | RpcEventPayload::DialogRequest(_)
+            | RpcEventPayload::HostToolCancel(_)
+            | RpcEventPayload::UriCancel(_) => {}
+        }
+
+        self.send_single_event(session_id, payload).await
+    }
+
+    async fn flush_turn_deltas(
+        &self,
+        session_id: Option<SessionId>,
+        turn_id: TurnId,
+    ) -> Result<(), RpcError> {
+        let flushed = {
+            let mut streams = self.lock_deltas();
+            let mut out = Vec::new();
+            for kind in [DeltaStreamKind::Thinking, DeltaStreamKind::Text] {
+                let key = DeltaStreamKey {
+                    session_id,
+                    turn_id,
+                    kind,
+                };
+                if let Some(mut stream) = streams.remove(&key) {
+                    let tail_bytes = stream.redactor.finish();
+                    stream.utf8_tail.extend_from_slice(&tail_bytes);
+                    let remaining = String::from_utf8_lossy(&stream.utf8_tail).into_owned();
+                    if !remaining.is_empty() {
+                        out.push((kind, stream.run_id, remaining));
+                    }
+                }
+            }
+            out
+        };
+
+        for (kind, run_id, text) in flushed {
+            let payload = match kind {
+                DeltaStreamKind::Text => RpcEventPayload::TextDelta(TextDeltaEvent {
+                    turn_id,
+                    delta: text,
+                }),
+                DeltaStreamKind::Thinking => RpcEventPayload::ThinkingDelta(ThinkingDeltaEvent {
+                    run_id: run_id.unwrap_or_else(RunId::initial),
+                    turn_id,
+                    delta: text,
+                }),
+            };
+            self.send_single_event(session_id, payload).await?;
+        }
+        Ok(())
+    }
+
+    fn filter_delta_chunk(
+        &self,
+        session_id: Option<SessionId>,
+        turn_id: TurnId,
+        run_id: Option<RunId>,
+        kind: DeltaStreamKind,
+        chunk: &str,
+    ) -> Option<String> {
+        let Some(fresh_redactor) = self.redactor.fork_streaming() else {
+            return Some(chunk.to_owned());
+        };
+        if fresh_redactor.max_holdback_bytes() == 0 {
+            return Some(chunk.to_owned());
+        }
+        let key = DeltaStreamKey {
+            session_id,
+            turn_id,
+            kind,
+        };
+        let mut streams = self.lock_deltas();
+        let entry = streams.entry(key).or_insert_with(|| ActiveDeltaStream {
+            redactor: fresh_redactor,
+            run_id,
+            utf8_tail: Vec::new(),
+        });
+        if entry.run_id.is_none() {
+            entry.run_id = run_id;
+        }
+        let safe_bytes = entry.redactor.push_chunk(chunk.as_bytes());
+        if safe_bytes.is_empty() {
+            return None;
+        }
+        entry.utf8_tail.extend_from_slice(&safe_bytes);
+        let emitted = take_valid_utf8_prefix(&mut entry.utf8_tail);
+        if emitted.is_empty() {
+            None
+        } else {
+            Some(emitted)
+        }
+    }
+
+    async fn send_single_event(
+        &self,
+        session_id: Option<SessionId>,
+        payload: RpcEventPayload,
+    ) -> Result<(), RpcError> {
+        if !self.allows_event(&payload) {
+            return Ok(());
+        }
+        let seq = self.next_event_seq()?;
+        let frame = RpcFrame::Event(RpcEvent::new(seq, session_id, payload));
+        match self.encode_redacted_line(&frame) {
+            Ok(line) => self.enqueue_line(line).await,
+            Err(RpcError::FrameTooLarge { size, max }) => {
+                let overflow_seq = self.next_event_seq()?;
+                let fallback = RpcFrame::Event(RpcEvent::new(
+                    overflow_seq,
+                    session_id,
+                    RpcEventPayload::Error(ErrorEvent {
+                        code: RpcErrorCode::FrameTooLarge,
+                        message: format!(
+                            "outbound RPC event exceeded maximum line size ({size} > {max} bytes)"
+                        ),
+                        run_id: None,
+                        turn_id: None,
+                    }),
+                ));
+                let fallback_line = self.encode_redacted_line(&fallback)?;
+                self.enqueue_line(fallback_line).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn allows_event(&self, payload: &RpcEventPayload) -> bool {
+        if payload.is_unfilterable() {
+            return true;
+        }
+        let guard = self.lock_filter();
+        guard
+            .as_ref()
+            .is_none_or(|allowlist| allowlist.contains(payload.event_name()))
+    }
+
+    fn next_event_seq(&self) -> Result<u64, RpcError> {
+        self.event_seq
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| RpcError::limit_exceeded("RPC event sequence counter overflowed"))
+    }
+
+    fn encode_redacted_line(&self, frame: &RpcFrame) -> Result<String, RpcError> {
+        let mut value = serde_json::to_value(frame)
+            .map_err(|error| RpcError::internal(format!("frame serialization failed: {error}")))?;
+        self.redactor.redact_json(&mut value);
+        let mut line = serde_json::to_string(&value)
+            .map_err(|error| RpcError::internal(format!("JSON encoding failed: {error}")))?;
+        line.push('\n');
+        if line.len() > self.max_line_bytes {
+            return Err(RpcError::FrameTooLarge {
+                size: line.len(),
+                max: self.max_line_bytes,
+            });
+        }
+        Ok(line)
+    }
+
+    async fn enqueue_line(&self, line: String) -> Result<(), RpcError> {
+        self.tx
+            .send(line)
+            .await
+            .map_err(|_| RpcError::Io("RPC outbound writer channel closed".to_owned()))
+    }
+
+    fn lock_filter(&self) -> MutexGuard<'_, Option<BTreeSet<String>>> {
+        self.event_filter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_deltas(&self) -> MutexGuard<'_, BTreeMap<DeltaStreamKey, ActiveDeltaStream>> {
+        self.delta_streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl RpcEventEmitter for OutboundWire {
+    async fn emit(
+        &self,
+        session_id: Option<SessionId>,
+        payload: RpcEventPayload,
+    ) -> Result<(), RpcError> {
+        self.send_event(session_id, payload).await
+    }
+}
+
+#[async_trait]
+impl ReverseRpcTransport for OutboundWire {
+    async fn send_reverse_request(&self, request: RpcRequest) -> Result<(), RpcError> {
+        let frame = RpcFrame::Request(request);
+        let line = self.encode_redacted_line(&frame)?;
+        self.enqueue_line(line).await
+    }
+}
+
+fn take_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
+    match std::str::from_utf8(buf) {
+        Ok(valid) => {
+            let text = valid.to_owned();
+            buf.clear();
+            text
+        }
+        Err(error) => {
+            let valid_up_to = error.valid_up_to();
+            if error.error_len().is_none() {
+                let prefix = buf
+                    .get(..valid_up_to)
+                    .and_then(|slice| std::str::from_utf8(slice).ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                buf.drain(..valid_up_to);
+                prefix
+            } else {
+                let text = String::from_utf8_lossy(buf).into_owned();
+                buf.clear();
+                text
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::BufReader;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_line_reader_rejects_oversized_and_non_utf8_lines_across_buffer_sizes() {
+        let input = b"12345678\n123456789\n\xff\nlast".as_slice();
+        for capacity in 1..=input.len() {
+            let mut reader = BufReader::with_capacity(capacity, input);
+            let mut observed = Vec::new();
+            loop {
+                match read_bounded_line(&mut reader, 9).await.unwrap() {
+                    InboundLine::EndOfInput => break,
+                    item => observed.push(item),
+                }
+            }
+            let [first, oversized, non_utf8, last] = observed.as_slice() else {
+                panic!("unexpected lines for capacity {capacity}: {observed:?}");
+            };
+            assert_eq!(*first, InboundLine::Line("12345678\n".to_owned()));
+            assert_eq!(
+                *oversized,
+                InboundLine::Rejected(RpcError::FrameTooLarge { size: 10, max: 9 })
+            );
+            assert!(matches!(
+                non_utf8,
+                InboundLine::Rejected(RpcError::ParseError(_))
+            ));
+            assert_eq!(*last, InboundLine::Line("last".to_owned()));
+        }
+    }
+
+    #[test]
+    fn valid_utf8_prefix_preserves_multibyte_codepoints_split_across_chunks() {
+        let emoji = "hi 🚀 done";
+        let bytes = emoji.as_bytes();
+        let mut buf = Vec::new();
+        let mut assembled = String::new();
+        for &byte in bytes {
+            buf.push(byte);
+            assembled.push_str(&take_valid_utf8_prefix(&mut buf));
+        }
+        assert_eq!(buf, Vec::<u8>::new());
+        assert_eq!(assembled, emoji);
+    }
+}
