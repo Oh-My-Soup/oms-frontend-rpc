@@ -58,10 +58,26 @@ impl HostToolRegistry {
         definitions: Vec<HostToolDefinition>,
         replace: bool,
     ) -> Result<Vec<HostToolName>, RpcError> {
+        let next = self.preview_register(definitions, replace)?;
+        Ok(self.replace_all(next))
+    }
+
+    /// Unregister the listed tool names, returning the remaining sorted tool names.
+    pub fn unregister(&self, names: &[HostToolName]) -> Vec<HostToolName> {
+        let next = self.preview_unregister(names);
+        self.replace_all(next)
+    }
+
+    /// Validate and compute the next tool map for `host_tool.register` without committing it yet.
+    pub(crate) fn preview_register(
+        &self,
+        definitions: Vec<HostToolDefinition>,
+        replace: bool,
+    ) -> Result<BTreeMap<HostToolName, HostToolDefinition>, RpcError> {
         for definition in &definitions {
             validate_tool_definition(definition)?;
         }
-        let mut guard = self.lock();
+        let guard = self.lock();
         let mut next = if replace {
             BTreeMap::new()
         } else {
@@ -75,16 +91,28 @@ impl HostToolRegistry {
             }
             next.insert(definition.name.clone(), definition);
         }
-        *guard = next;
-        Ok(guard.keys().cloned().collect())
+        Ok(next)
     }
 
-    /// Unregister the listed tool names, returning the remaining sorted tool names.
-    pub fn unregister(&self, names: &[HostToolName]) -> Vec<HostToolName> {
-        let mut guard = self.lock();
+    /// Compute the next tool map for `host_tool.unregister` without committing it yet.
+    pub(crate) fn preview_unregister(
+        &self,
+        names: &[HostToolName],
+    ) -> BTreeMap<HostToolName, HostToolDefinition> {
+        let mut next = self.lock().clone();
         for name in names {
-            guard.remove(name);
+            next.remove(name);
         }
+        next
+    }
+
+    /// Atomically commit a pre-validated tool map, returning sorted tool names.
+    pub(crate) fn replace_all(
+        &self,
+        next: BTreeMap<HostToolName, HostToolDefinition>,
+    ) -> Vec<HostToolName> {
+        let mut guard = self.lock();
+        *guard = next;
         guard.keys().cloned().collect()
     }
 
@@ -131,6 +159,22 @@ impl HostUriRegistry {
         definitions: Vec<HostUriSchemeDefinition>,
         replace: bool,
     ) -> Result<Vec<HostUriScheme>, RpcError> {
+        let next = self.preview_register(definitions, replace)?;
+        Ok(self.replace_all(next))
+    }
+
+    /// Unregister the listed URI schemes, returning remaining sorted scheme identifiers.
+    pub fn unregister(&self, schemes: &[HostUriScheme]) -> Vec<HostUriScheme> {
+        let next = self.preview_unregister(schemes);
+        self.replace_all(next)
+    }
+
+    /// Validate and compute the next URI scheme map for `uri.register` without committing it yet.
+    pub(crate) fn preview_register(
+        &self,
+        definitions: Vec<HostUriSchemeDefinition>,
+        replace: bool,
+    ) -> Result<BTreeMap<HostUriScheme, HostUriSchemeDefinition>, RpcError> {
         for definition in &definitions {
             if let Some(description) = &definition.description {
                 if description.len() > MAX_HOST_DESCRIPTION_BYTES {
@@ -141,7 +185,7 @@ impl HostUriRegistry {
                 }
             }
         }
-        let mut guard = self.lock();
+        let guard = self.lock();
         let mut next = if replace {
             BTreeMap::new()
         } else {
@@ -155,16 +199,28 @@ impl HostUriRegistry {
             }
             next.insert(definition.scheme.clone(), definition);
         }
-        *guard = next;
-        Ok(guard.keys().cloned().collect())
+        Ok(next)
     }
 
-    /// Unregister the listed URI schemes, returning remaining sorted scheme identifiers.
-    pub fn unregister(&self, schemes: &[HostUriScheme]) -> Vec<HostUriScheme> {
-        let mut guard = self.lock();
+    /// Compute the next URI scheme map for `uri.unregister` without committing it yet.
+    pub(crate) fn preview_unregister(
+        &self,
+        schemes: &[HostUriScheme],
+    ) -> BTreeMap<HostUriScheme, HostUriSchemeDefinition> {
+        let mut next = self.lock().clone();
         for scheme in schemes {
-            guard.remove(scheme);
+            next.remove(scheme);
         }
+        next
+    }
+
+    /// Atomically commit a pre-validated URI scheme map, returning sorted scheme identifiers.
+    pub(crate) fn replace_all(
+        &self,
+        next: BTreeMap<HostUriScheme, HostUriSchemeDefinition>,
+    ) -> Vec<HostUriScheme> {
+        let mut guard = self.lock();
+        *guard = next;
         guard.keys().cloned().collect()
     }
 
@@ -403,20 +459,32 @@ impl ReverseRpcBridge {
                 },
             );
         }
+        let mut pending_guard = PendingReverseGuard {
+            bridge: self,
+            request_id: request_id.clone(),
+            active: true,
+        };
 
-        if let Err(error) = self.transport.send_reverse_request(request).await {
-            let _removed = self.lock_state().pending.remove(&request_id);
-            return Err(error);
-        }
+        self.transport.send_reverse_request(request).await?;
 
         match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(Ok(response))) => parse_host_response(method, response),
-            Ok(Ok(Err(error))) => Err(error),
-            Ok(Err(_)) => Err(RpcError::cancelled(format!(
-                "reverse RPC `{method}` channel closed before response"
-            ))),
+            Ok(Ok(Ok(response))) => {
+                pending_guard.active = false;
+                parse_host_response(method, response)
+            }
+            Ok(Ok(Err(error))) => {
+                pending_guard.active = false;
+                Err(error)
+            }
+            Ok(Err(_)) => {
+                pending_guard.active = false;
+                Err(RpcError::cancelled(format!(
+                    "reverse RPC `{method}` channel closed before response"
+                )))
+            }
             Err(_) => {
                 let _removed = self.lock_state().pending.remove(&request_id);
+                pending_guard.active = false;
                 let cancel_event = match cancel_kind {
                     CancelKind::HostTool => RpcEventPayload::HostToolCancel(HostCancelEvent {
                         target_request_id: request_id.clone(),
@@ -449,6 +517,20 @@ impl ReverseRpcBridge {
 
     fn lock_state(&self) -> MutexGuard<'_, ReverseBridgeState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct PendingReverseGuard<'a> {
+    bridge: &'a ReverseRpcBridge,
+    request_id: RpcRequestId,
+    active: bool,
+}
+
+impl Drop for PendingReverseGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _removed = self.bridge.lock_state().pending.remove(&self.request_id);
+        }
     }
 }
 

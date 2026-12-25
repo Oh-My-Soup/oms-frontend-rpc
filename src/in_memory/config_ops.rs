@@ -26,7 +26,6 @@ use crate::{
         SubagentListResult, TodoClearParams, TodoClearResult, TodoListParams, TodoListResult,
         TodoSetParams, TodoSetResult, TodoUpdateParams, TodoUpdateResult,
     },
-    security::now_unix_ms,
 };
 
 impl InMemoryRpcHost {
@@ -239,7 +238,7 @@ impl InMemoryRpcHost {
         &self,
         params: NotesAddParams,
     ) -> Result<NotesAddResult, RpcError> {
-        let note = SessionNote::new(params.id, params.body, now_unix_ms(), params.pinned)
+        let note = SessionNote::new(params.id, params.body, self.now_unix_ms(), params.pinned)
             .map_err(|error| RpcError::invalid_params(error.to_string()))?;
         let mut state = self.lock();
         let sid = resolve_session_id(&state, params.session_id);
@@ -437,7 +436,7 @@ impl InMemoryRpcHost {
         );
         if was_active {
             subagent.status = RpcSubagentStatus::Cancelled;
-            subagent.updated_at_unix_ms = now_unix_ms();
+            subagent.updated_at_unix_ms = self.now_unix_ms();
         }
         Ok(SubagentCancelResult {
             subagent_id: params.subagent_id,
@@ -506,6 +505,7 @@ impl InMemoryRpcHost {
         let seq = state.auth_rotation_counter;
         let handle = SecretHandleId::new(format!("sec-{}-{seq}", params.provider))
             .map_err(|error| RpcError::internal(error.to_string()))?;
+        let expires_at = self.now_unix_ms().saturating_add(3_600_000);
         state.auth_providers.insert(
             params.provider.clone(),
             RpcAuthProviderStatus {
@@ -513,7 +513,7 @@ impl InMemoryRpcHost {
                 authenticated: true,
                 account_label: Some(format!("authenticated-{}", params.provider)),
                 secret_handle: Some(handle.clone()),
-                expires_at_unix_ms: Some(now_unix_ms().saturating_add(3_600_000)),
+                expires_at_unix_ms: Some(expires_at),
                 can_rotate: true,
             },
         );
@@ -547,7 +547,7 @@ impl InMemoryRpcHost {
         let seq = state.auth_rotation_counter;
         let new_handle = SecretHandleId::new(format!("sec-{}-{seq}", params.provider))
             .map_err(|error| RpcError::internal(error.to_string()))?;
-        let expires_at = now_unix_ms().saturating_add(3_600_000);
+        let expires_at = self.now_unix_ms().saturating_add(3_600_000);
         if let Some(status) = state.auth_providers.get_mut(&params.provider) {
             status.authenticated = true;
             status.secret_handle = Some(new_handle.clone());

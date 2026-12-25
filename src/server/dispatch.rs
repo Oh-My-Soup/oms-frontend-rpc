@@ -2,21 +2,39 @@
 
 use std::{future::Future, sync::Arc};
 
+use oms_contracts::SessionId;
 use serde::Serialize;
 use tokio::task::JoinSet;
 
-use super::{ServerSession, TurnSlot, line_io::OutboundWire};
+use super::{
+    ServerSession, TurnSlot,
+    line_io::{OutboundWire, sanitize_error_method},
+};
 use crate::{
-    error::{MAX_PROMPT_ATTACHMENTS, MAX_TODO_ITEMS, RPC_PROTOCOL_VERSION, RpcError},
+    error::{
+        MAX_CONCURRENT_RPC_TASKS, MAX_PROMPT_ATTACHMENTS, MAX_TODO_ITEMS, RPC_PROTOCOL_VERSION,
+        RpcError, RpcErrorCode,
+    },
     host::{RpcContext, RpcRuntimeHost},
     ids::RpcRequestId,
     protocol::{
-        DialogRespondResult, EventFilterResult, HostToolListResult, HostToolRegisterResult,
-        HostToolUnregisterResult, HostUriListResult, HostUriRegisterResult,
-        HostUriUnregisterResult, PermissionRespondResult, RpcCommand, RpcHelloResult,
-        RpcPongResult, RpcRequest, RpcResponse, RpcServerCapabilities,
+        DialogRespondResult, EventFilterResult, HostToolDefinition, HostToolListResult,
+        HostToolRegisterResult, HostToolUnregisterResult, HostUriListResult, HostUriRegisterResult,
+        HostUriSchemeDefinition, HostUriUnregisterResult, PermissionRespondResult, RpcCommand,
+        RpcHelloResult, RpcPongResult, RpcRequest, RpcResponse, RpcServerCapabilities,
+        SessionInfoParams,
     },
 };
+
+struct TurnSlotGuard {
+    slot: Arc<TurnSlot>,
+}
+
+impl Drop for TurnSlotGuard {
+    fn drop(&mut self) {
+        self.slot.mark_finished();
+    }
+}
 
 impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
     pub(super) async fn dispatch_request(&mut self, request: RpcRequest) -> Result<(), RpcError> {
@@ -24,7 +42,11 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
         let method = request.method.clone();
         if let Err(error) = request.validate_method() {
             self.wire
-                .send_response(RpcResponse::err(id, method, error.to_wire_body()))
+                .send_response(RpcResponse::err(
+                    id,
+                    sanitize_error_method(&method),
+                    error.to_wire_body(),
+                ))
                 .await?;
             return Ok(());
         }
@@ -43,7 +65,7 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
         // stays free to dispatch reverse RPC responses, `permission.respond`, `dialog.respond`,
         // `steer`, `follow_up`, and `abort` without deadlocking.
         match command {
-            RpcCommand::Prompt(params) => {
+            RpcCommand::Prompt(mut params) => {
                 if params.text.trim().is_empty() && params.attachments.is_empty() {
                     self.wire
                         .send_response(RpcResponse::err(
@@ -71,7 +93,20 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                         .await?;
                     return Ok(());
                 }
-                let turn_key = params.session_id;
+                let (turn_key, pin_session) =
+                    match self.resolve_turn_session(params.session_id).await {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            self.wire
+                                .send_response(RpcResponse::err(id, method, error.to_wire_body()))
+                                .await?;
+                            return Ok(());
+                        }
+                    };
+                if pin_session {
+                    params.session_id = Some(turn_key);
+                }
+                self.reap_finished_tasks();
                 let has_active_turn = self
                     .active_turns
                     .get(&turn_key)
@@ -89,6 +124,9 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                         .await?;
                     return Ok(());
                 }
+                if !self.check_task_capacity(id.as_ref(), &method).await? {
+                    return Ok(());
+                }
                 let slot = if has_active_turn {
                     None
                 } else {
@@ -99,18 +137,30 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 let host = Arc::clone(&self.host);
                 let task_ctx = self.ctx.clone();
                 let task_wire = Arc::clone(&self.wire);
-                self.tasks.push(tokio::spawn(async move {
+                self.tasks.spawn(async move {
+                    let turn_guard = slot.map(|turn_slot| TurnSlotGuard { slot: turn_slot });
                     let outcome =
                         run_isolated(async move { host.prompt(params, task_ctx).await }).await;
-                    if let Some(turn_slot) = slot {
-                        turn_slot.mark_finished();
-                    }
+                    drop(turn_guard);
                     send_typed_result(&task_wire, id, method, outcome).await;
-                }));
+                });
                 return Ok(());
             }
-            RpcCommand::Retry(params) => {
-                let turn_key = params.session_id;
+            RpcCommand::Retry(mut params) => {
+                let (turn_key, pin_session) =
+                    match self.resolve_turn_session(params.session_id).await {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            self.wire
+                                .send_response(RpcResponse::err(id, method, error.to_wire_body()))
+                                .await?;
+                            return Ok(());
+                        }
+                    };
+                if pin_session {
+                    params.session_id = Some(turn_key);
+                }
+                self.reap_finished_tasks();
                 if self
                     .active_turns
                     .get(&turn_key)
@@ -128,47 +178,56 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                         .await?;
                     return Ok(());
                 }
+                if !self.check_task_capacity(id.as_ref(), &method).await? {
+                    return Ok(());
+                }
                 let fresh = Arc::new(TurnSlot::new());
                 self.active_turns.insert(turn_key, Arc::clone(&fresh));
                 let host = Arc::clone(&self.host);
                 let task_ctx = self.ctx.clone();
                 let task_wire = Arc::clone(&self.wire);
-                self.tasks.push(tokio::spawn(async move {
+                self.tasks.spawn(async move {
+                    let turn_guard = TurnSlotGuard { slot: fresh };
                     let outcome =
                         run_isolated(async move { host.retry(params, task_ctx).await }).await;
-                    fresh.mark_finished();
+                    drop(turn_guard);
                     send_typed_result(&task_wire, id, method, outcome).await;
-                }));
+                });
                 return Ok(());
             }
             RpcCommand::Compact(params) => {
                 self.spawn_host_call(id, method, move |host, ctx| async move {
                     host.compact(params, ctx).await
-                });
+                })
+                .await?;
                 return Ok(());
             }
             RpcCommand::Shake(params) => {
                 self.spawn_host_call(id, method, move |host, ctx| async move {
                     host.shake(params, ctx).await
-                });
+                })
+                .await?;
                 return Ok(());
             }
             RpcCommand::Handoff(params) => {
                 self.spawn_host_call(id, method, move |host, ctx| async move {
                     host.handoff(params, ctx).await
-                });
+                })
+                .await?;
                 return Ok(());
             }
             RpcCommand::AuthLogin(params) => {
                 self.spawn_host_call(id, method, move |host, ctx| async move {
                     host.auth_login(params, ctx).await
-                });
+                })
+                .await?;
                 return Ok(());
             }
             RpcCommand::AuthRotate(params) => {
                 self.spawn_host_call(id, method, move |host, ctx| async move {
                     host.auth_rotate(params, ctx).await
-                });
+                })
+                .await?;
                 return Ok(());
             }
             other => {
@@ -179,18 +238,75 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
         Ok(())
     }
 
-    fn spawn_host_call<T, F, Fut>(&mut self, id: Option<RpcRequestId>, method: String, call: F)
+    async fn resolve_turn_session(
+        &mut self,
+        requested: Option<SessionId>,
+    ) -> Result<(SessionId, bool), RpcError> {
+        if let Some(sid) = requested {
+            return Ok((sid, false));
+        }
+        let host = Arc::clone(&self.host);
+        let ctx = self.ctx.clone();
+        match run_isolated(async move {
+            host.session_info(SessionInfoParams { session_id: None }, ctx)
+                .await
+        })
+        .await
+        {
+            Ok(info) => {
+                self.fallback_active_session = info.session_id;
+                Ok((info.session_id, true))
+            }
+            Err(error) if error.code() == RpcErrorCode::NotSupported => {
+                Ok((self.fallback_active_session, false))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn check_task_capacity(
+        &mut self,
+        id: Option<&RpcRequestId>,
+        method: &str,
+    ) -> Result<bool, RpcError> {
+        self.reap_finished_tasks();
+        if self.tasks.len() >= MAX_CONCURRENT_RPC_TASKS {
+            self.wire
+                .send_response(RpcResponse::err(
+                    id.cloned(),
+                    method.to_owned(),
+                    RpcError::limit_exceeded(format!(
+                        "maximum concurrent in-flight RPC tasks ({MAX_CONCURRENT_RPC_TASKS}) reached"
+                    ))
+                    .to_wire_body(),
+                ))
+                .await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    async fn spawn_host_call<T, F, Fut>(
+        &mut self,
+        id: Option<RpcRequestId>,
+        method: String,
+        call: F,
+    ) -> Result<(), RpcError>
     where
         T: Serialize + Send + 'static,
         F: FnOnce(Arc<H>, RpcContext) -> Fut,
         Fut: Future<Output = Result<T, RpcError>> + Send + 'static,
     {
+        if !self.check_task_capacity(id.as_ref(), &method).await? {
+            return Ok(());
+        }
         let future = call(Arc::clone(&self.host), self.ctx.clone());
         let task_wire = Arc::clone(&self.wire);
-        self.tasks.push(tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let outcome = run_isolated(future).await;
             send_typed_result(&task_wire, id, method, outcome).await;
-        }));
+        });
+        Ok(())
     }
 
     async fn call_inline<T, F, Fut>(
@@ -209,7 +325,7 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
     }
 
     async fn dispatch_inline(
-        &self,
+        &mut self,
         id: Option<RpcRequestId>,
         method: String,
         command: RpcCommand,
@@ -226,9 +342,13 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
             }
 
             RpcCommand::HostToolRegister(params) => {
-                match self.tool_registry.register(params.tools, params.replace) {
-                    Ok(registered) => {
-                        let snapshot = self.tool_registry.list();
+                match self
+                    .tool_registry
+                    .preview_register(params.tools, params.replace)
+                {
+                    Ok(candidate) => {
+                        let snapshot: Vec<HostToolDefinition> =
+                            candidate.values().cloned().collect();
                         let host = Arc::clone(&self.host);
                         let hook_ctx = self.ctx.clone();
                         match run_isolated(async move {
@@ -237,6 +357,7 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                         .await
                         {
                             Ok(()) => {
+                                let registered = self.tool_registry.replace_all(candidate);
                                 to_response(id, method, Ok(HostToolRegisterResult { registered }))
                             }
                             Err(error) => RpcResponse::err(id, method, error.to_wire_body()),
@@ -246,8 +367,8 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 }
             }
             RpcCommand::HostToolUnregister(params) => {
-                let remaining = self.tool_registry.unregister(&params.names);
-                let snapshot = self.tool_registry.list();
+                let candidate = self.tool_registry.preview_unregister(&params.names);
+                let snapshot: Vec<HostToolDefinition> = candidate.values().cloned().collect();
                 let host = Arc::clone(&self.host);
                 let hook_ctx = self.ctx.clone();
                 match run_isolated(
@@ -255,7 +376,10 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 )
                 .await
                 {
-                    Ok(()) => to_response(id, method, Ok(HostToolUnregisterResult { remaining })),
+                    Ok(()) => {
+                        let remaining = self.tool_registry.replace_all(candidate);
+                        to_response(id, method, Ok(HostToolUnregisterResult { remaining }))
+                    }
                     Err(error) => RpcResponse::err(id, method, error.to_wire_body()),
                 }
             }
@@ -267,9 +391,13 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 }),
             ),
             RpcCommand::UriRegister(params) => {
-                match self.uri_registry.register(params.schemes, params.replace) {
-                    Ok(schemes) => {
-                        let snapshot = self.uri_registry.list();
+                match self
+                    .uri_registry
+                    .preview_register(params.schemes, params.replace)
+                {
+                    Ok(candidate) => {
+                        let snapshot: Vec<HostUriSchemeDefinition> =
+                            candidate.values().cloned().collect();
                         let host = Arc::clone(&self.host);
                         let hook_ctx = self.ctx.clone();
                         match run_isolated(async move {
@@ -278,6 +406,7 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                         .await
                         {
                             Ok(()) => {
+                                let schemes = self.uri_registry.replace_all(candidate);
                                 to_response(id, method, Ok(HostUriRegisterResult { schemes }))
                             }
                             Err(error) => RpcResponse::err(id, method, error.to_wire_body()),
@@ -287,8 +416,8 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 }
             }
             RpcCommand::UriUnregister(params) => {
-                let remaining = self.uri_registry.unregister(&params.schemes);
-                let snapshot = self.uri_registry.list();
+                let candidate = self.uri_registry.preview_unregister(&params.schemes);
+                let snapshot: Vec<HostUriSchemeDefinition> = candidate.values().cloned().collect();
                 let host = Arc::clone(&self.host);
                 let hook_ctx = self.ctx.clone();
                 match run_isolated(async move {
@@ -296,7 +425,10 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 })
                 .await
                 {
-                    Ok(()) => to_response(id, method, Ok(HostUriUnregisterResult { remaining })),
+                    Ok(()) => {
+                        let remaining = self.uri_registry.replace_all(candidate);
+                        to_response(id, method, Ok(HostUriUnregisterResult { remaining }))
+                    }
                     Err(error) => RpcResponse::err(id, method, error.to_wire_body()),
                 }
             }
@@ -361,16 +493,24 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 .await
             }
             RpcCommand::SessionNew(params) => {
-                self.call_inline(id, method, move |host, ctx| async move {
-                    host.session_new(params, ctx).await
-                })
-                .await
+                let host = Arc::clone(&self.host);
+                let ctx = self.ctx.clone();
+                let outcome =
+                    run_isolated(async move { host.session_new(params, ctx).await }).await;
+                if let Ok(ref created) = outcome {
+                    self.fallback_active_session = created.session_id;
+                }
+                to_response(id, method, outcome)
             }
             RpcCommand::SessionResume(params) => {
-                self.call_inline(id, method, move |host, ctx| async move {
-                    host.session_resume(params, ctx).await
-                })
-                .await
+                let host = Arc::clone(&self.host);
+                let ctx = self.ctx.clone();
+                let outcome =
+                    run_isolated(async move { host.session_resume(params, ctx).await }).await;
+                if let Ok(ref resumed) = outcome {
+                    self.fallback_active_session = resumed.session_id;
+                }
+                to_response(id, method, outcome)
             }
             RpcCommand::SessionBranch(params) => {
                 self.call_inline(id, method, move |host, ctx| async move {
@@ -379,10 +519,14 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 .await
             }
             RpcCommand::SessionFork(params) => {
-                self.call_inline(id, method, move |host, ctx| async move {
-                    host.session_fork(params, ctx).await
-                })
-                .await
+                let host = Arc::clone(&self.host);
+                let ctx = self.ctx.clone();
+                let outcome =
+                    run_isolated(async move { host.session_fork(params, ctx).await }).await;
+                if let Ok(ref forked) = outcome {
+                    self.fallback_active_session = forked.session_id;
+                }
+                to_response(id, method, outcome)
             }
             RpcCommand::SessionTree(params) => {
                 self.call_inline(id, method, move |host, ctx| async move {

@@ -83,8 +83,9 @@ impl InMemoryRpcHost {
             "handoff from {source_id} ({entry_count} entries; local_only={})",
             params.local_only
         );
-        let mut target = StoredSession::new(target_id, model, Some("handoff".to_owned()));
-        target.append_entry("system", summary.clone())?;
+        let now = self.now_unix_ms();
+        let mut target = StoredSession::new(target_id, model, Some("handoff".to_owned()), now);
+        target.append_entry("system", summary.clone(), now)?;
         state.sessions.insert(target_id, target);
         state.active_session = target_id;
         Ok(HandoffResult {
@@ -151,7 +152,7 @@ impl InMemoryRpcHost {
                 .checked_next()
                 .map_err(|_| RpcError::limit_exceeded("session ID counter overflowed"))?;
             let model = params.model.unwrap_or_else(|| "gpt-5.4".to_owned());
-            let session = StoredSession::new(sid, model, params.label);
+            let session = StoredSession::new(sid, model, params.label, self.now_unix_ms());
             let branch_id = session.branch_id;
             let lease_epoch = session.lease_epoch;
             state.sessions.insert(sid, session);
@@ -242,6 +243,7 @@ impl InMemoryRpcHost {
             .checked_next()
             .map_err(|_| RpcError::limit_exceeded("session ID counter overflowed"))?;
         forked.session_id = new_sid;
+        forked.is_streaming = false;
         if let Some(branch) = params.from_branch_id {
             forked.branch_id = branch;
         }
@@ -380,6 +382,7 @@ impl InMemoryRpcHost {
     pub(super) fn handle_session_export(
         &self,
         params: &SessionExportParams,
+        ctx: &RpcContext,
     ) -> Result<SessionExportResult, RpcError> {
         let state = self.lock();
         let sid = resolve_session_id(&state, params.session_id);
@@ -392,40 +395,45 @@ impl InMemoryRpcHost {
                     .map(|entry| {
                         json!({
                             "entry_id": entry.entry_id,
-                            "role": entry.role,
-                            "text": entry.text,
+                            "role": ctx.redact_str(&entry.role),
+                            "text": ctx.redact_str(&entry.text),
                         })
                     })
                     .collect();
-                serde_json::to_string(&json!({
+                let mut exported = json!({
                     "session_id": sid,
-                    "model": session.model,
+                    "model": ctx.redact_str(&session.model),
                     "entries": items,
-                }))
-                .map_err(|error| RpcError::internal(format!("export failed: {error}")))?
+                });
+                ctx.redact_json(&mut exported);
+                let encoded = serde_json::to_string(&exported)
+                    .map_err(|error| RpcError::internal(format!("export failed: {error}")))?;
+                ctx.redact_str(&encoded)
             }
             SessionExportFormat::Markdown => {
                 let mut out = format!("# Session {sid}\n\n");
                 for entry in &session.entries {
                     out.push_str("## ");
-                    out.push_str(&entry.role);
+                    out.push_str(&ctx.redact_str(&entry.role));
                     out.push('\n');
-                    out.push_str(&entry.text);
+                    out.push_str(&ctx.redact_str(&entry.text));
                     out.push_str("\n\n");
                 }
-                out
+                ctx.redact_str(&out)
             }
             SessionExportFormat::Html => {
                 let mut out = format!("<!doctype html><html><body><h1>Session {sid}</h1>");
                 for entry in &session.entries {
+                    let safe_role = escape_html(&ctx.redact_str(&entry.role));
+                    let safe_text = escape_html(&ctx.redact_str(&entry.text));
                     out.push_str("<p><strong>");
-                    out.push_str(&entry.role);
+                    out.push_str(&safe_role);
                     out.push_str(":</strong> ");
-                    out.push_str(&entry.text);
+                    out.push_str(&safe_text);
                     out.push_str("</p>");
                 }
                 out.push_str("</body></html>");
-                out
+                ctx.redact_str(&out)
             }
         };
         let byte_len = content.len();
@@ -436,4 +444,19 @@ impl InMemoryRpcHost {
             byte_len,
         })
     }
+}
+
+fn escape_html(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
 }

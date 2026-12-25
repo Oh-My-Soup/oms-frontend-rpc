@@ -16,7 +16,7 @@ use oms_contracts::SessionId;
 use tokio::{
     io::{AsyncBufRead, AsyncWrite},
     sync::{mpsc, oneshot},
-    task::JoinHandle,
+    task::JoinSet,
 };
 
 use self::line_io::{
@@ -180,19 +180,19 @@ impl<H: RpcRuntimeHost> RpcServer<H> {
         // Peer will send no more frames: fail-closed any waiter blocked on stdin input.
         session.close_pending_waiters("RPC peer closed input stream (EOF)");
 
-        let tasks = session.take_tasks();
+        let mut tasks = session.take_tasks();
         if read_result.is_ok() {
             tokio::select! {
-                () = session.wire.closed() => {}
-                () = join_all_tasks(tasks) => {}
+                () = session.wire.closed() => {
+                    tasks.shutdown().await;
+                }
+                () = drain_task_set(&mut tasks) => {}
             }
             if !session.wire.is_closed() {
                 session.wire.flush_all_deltas().await;
             }
         } else {
-            for task in tasks {
-                task.abort();
-            }
+            tasks.shutdown().await;
         }
 
         // Release all outbound senders so the writer flushes every queued frame and exits cleanly.
@@ -218,8 +218,9 @@ struct ServerSession<H: RpcRuntimeHost> {
     dialog_broker: Arc<DialogBroker>,
     permission_gate: Arc<RpcPermissionGate>,
     ctx: RpcContext,
-    active_turns: BTreeMap<Option<SessionId>, Arc<TurnSlot>>,
-    tasks: Vec<JoinHandle<()>>,
+    fallback_active_session: SessionId,
+    active_turns: BTreeMap<SessionId, Arc<TurnSlot>>,
+    tasks: JoinSet<()>,
 }
 
 impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
@@ -258,6 +259,7 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
             Arc::clone(&uri_registry),
             Arc::clone(&dialog_broker),
             Arc::clone(&permission_gate),
+            config.redactor.clone(),
         );
         Self {
             host,
@@ -269,8 +271,9 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
             dialog_broker,
             permission_gate,
             ctx,
+            fallback_active_session: SessionId::initial(),
             active_turns: BTreeMap::new(),
-            tasks: Vec::new(),
+            tasks: JoinSet::new(),
         }
     }
 
@@ -280,8 +283,13 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
         self.permission_gate.close(reason);
     }
 
-    fn take_tasks(&mut self) -> Vec<JoinHandle<()>> {
+    fn take_tasks(&mut self) -> JoinSet<()> {
         std::mem::take(&mut self.tasks)
+    }
+
+    pub(super) fn reap_finished_tasks(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
+        self.active_turns.retain(|_, slot| !slot.is_finished());
     }
 
     async fn run_read_loop<R: AsyncBufRead + Unpin + Send>(
@@ -316,8 +324,7 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 }
             };
 
-            self.active_turns.retain(|_, slot| !slot.is_finished());
-            self.tasks.retain(|task| !task.is_finished());
+            self.reap_finished_tasks();
 
             match frame {
                 RpcFrame::Response(response) => {
@@ -366,8 +373,6 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
     }
 }
 
-async fn join_all_tasks(tasks: Vec<JoinHandle<()>>) {
-    for task in tasks {
-        drop(task.await);
-    }
+async fn drain_task_set(tasks: &mut JoinSet<()>) {
+    while tasks.join_next().await.is_some() {}
 }

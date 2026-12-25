@@ -221,7 +221,8 @@ pub struct DialogRespondResult {
 pub enum RpcPermissionOptionKind {
     /// Authorize this single bound invocation only.
     AllowOnce,
-    /// Authorize for the configured execution context scope (low/medium severity only).
+    /// Authorize for the configured execution context scope (only when severity, capabilities,
+    /// and speculation class permit scope-cached approvals per `R6`/`R13`/`R16`).
     AllowAlways,
     /// Deny this invocation.
     RejectOnce,

@@ -16,7 +16,13 @@ use crate::{
 };
 
 /// Event names that cannot be suppressed by `rpc.event_filter` (security and liveness critical).
-pub const UNFILTERABLE_EVENT_NAMES: &[&str] = &["permission.request", "dialog.request", "error"];
+pub const UNFILTERABLE_EVENT_NAMES: &[&str] = &[
+    "permission.request",
+    "dialog.request",
+    "error",
+    "host_tool.cancel",
+    "uri.cancel",
+];
 
 /// Subagent event sub-category carried on `subagent.event`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -488,4 +494,110 @@ fn fallback_dialog_id(raw: &str) -> RpcDialogId {
         .take(64)
         .collect();
     RpcDialogId::new(sanitized).unwrap_or_else(|_| RpcDialogId::fallback())
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::ToolOutput;
+
+    use super::*;
+
+    #[test]
+    fn unfilterable_event_names_constant_matches_payload_is_unfilterable_exhaustively() {
+        let all_payloads = vec![
+            RpcEventPayload::SessionReady(SessionReadyEvent {
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                lease_epoch: LeaseEpoch::initial(),
+            }),
+            RpcEventPayload::TurnStart(TurnStartEvent {
+                run_id: RunId::initial(),
+                turn_id: TurnId::initial(),
+            }),
+            RpcEventPayload::TextDelta(TextDeltaEvent {
+                turn_id: TurnId::initial(),
+                delta: "a".to_owned(),
+            }),
+            RpcEventPayload::ThinkingDelta(ThinkingDeltaEvent {
+                run_id: RunId::initial(),
+                turn_id: TurnId::initial(),
+                delta: "b".to_owned(),
+            }),
+            RpcEventPayload::ToolStart(ToolStartEvent {
+                turn_id: TurnId::initial(),
+                logical_call_id: LogicalCallId::initial(),
+                tool_name: "read".to_owned(),
+                state: EffectLifecycleState::Dispatched,
+            }),
+            RpcEventPayload::ToolProgress(ToolProgressEvent {
+                turn_id: None,
+                logical_call_id: LogicalCallId::initial(),
+                message: "progress".to_owned(),
+                bytes_processed: None,
+                total_bytes: None,
+            }),
+            RpcEventPayload::ToolEnd(ToolEndEvent {
+                turn_id: TurnId::initial(),
+                logical_call_id: LogicalCallId::initial(),
+                tool_name: "read".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text("ok"),
+                },
+            }),
+            RpcEventPayload::SubagentEvent(SubagentEvent {
+                subagent_id: SubagentId::new("sub-1").unwrap(),
+                kind: SubagentEventKind::Progress,
+                summary: "running".to_owned(),
+                payload: None,
+            }),
+            RpcEventPayload::PermissionRequest(PermissionRequestEvent {
+                approval_id: RpcApprovalId::new("appr-1").unwrap(),
+                tool_id: "fs.write".to_owned(),
+                summary: "write".to_owned(),
+                severity: ApprovalSeverity::Low,
+                options: Vec::new(),
+            }),
+            RpcEventPayload::DialogRequest(DialogRequestEvent {
+                dialog_id: RpcDialogId::new("dlg-1").unwrap(),
+                kind: RpcDialogKind::Notify,
+                title: "hi".to_owned(),
+                message: None,
+                options: Vec::new(),
+                placeholder: None,
+                timeout_ms: None,
+            }),
+            RpcEventPayload::TurnEnd(TurnEndEvent {
+                run_id: RunId::initial(),
+                turn_id: TurnId::initial(),
+                finish_reason: ProviderFinishReason::Stop,
+            }),
+            RpcEventPayload::Error(ErrorEvent {
+                code: RpcErrorCode::InternalError,
+                message: "err".to_owned(),
+                run_id: None,
+                turn_id: None,
+            }),
+            RpcEventPayload::HostToolCancel(HostCancelEvent {
+                target_request_id: RpcRequestId::new("rev-1").unwrap(),
+            }),
+            RpcEventPayload::UriCancel(HostCancelEvent {
+                target_request_id: RpcRequestId::new("rev-2").unwrap(),
+            }),
+        ];
+
+        let mut unfilterable_seen = Vec::new();
+        for payload in &all_payloads {
+            let name = payload.event_name();
+            let in_const = UNFILTERABLE_EVENT_NAMES.contains(&name);
+            assert_eq!(
+                payload.is_unfilterable(),
+                in_const,
+                "UNFILTERABLE_EVENT_NAMES disagreed with is_unfilterable() for `{name}`"
+            );
+            if payload.is_unfilterable() {
+                unfilterable_seen.push(name);
+            }
+        }
+        assert_eq!(unfilterable_seen.len(), UNFILTERABLE_EVENT_NAMES.len());
+    }
 }

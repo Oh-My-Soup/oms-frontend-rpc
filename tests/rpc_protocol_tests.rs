@@ -26,22 +26,22 @@ use oms_frontend_rpc::{
     HostToolRegisterParams, HostToolUnregisterParams, HostUriReadParams, HostUriReadResult,
     HostUriRegisterParams, HostUriScheme, HostUriSchemeDefinition, HostUriWriteParams,
     HostUriWriteResult, InMemoryRpcHost, JobId, JobsCancelParams, JobsListParams,
-    METHOD_HOST_TOOL_INVOKE, METHOD_URI_READ, METHOD_URI_WRITE, ModeSetParams, ModelListParams,
-    ModelSetParams, NotesAddParams, NotesClearParams, NotesListParams, NotesPinParams,
-    NotesRemoveParams, PermissionRespondParams, PresetListParams, PresetSetParams, PromptParams,
-    PromptResult, ProviderId, RPC_PROTOCOL_VERSION, RPC_REDACTION_SENTINEL, RetryParams,
-    RpcApprovalId, RpcAuthLoginMode, RpcContext, RpcDialogId, RpcDialogKind, RpcDialogResponse,
-    RpcError, RpcErrorBody, RpcErrorCode, RpcEvent, RpcEventPayload, RpcExecutionMode, RpcFrame,
-    RpcHelloParams, RpcJobInfo, RpcJobStatus, RpcPermissionOutcome, RpcPermissionPolicy,
-    RpcRequest, RpcRequestId, RpcResponse, RpcRuntimeHost, RpcSecretRedactor, RpcServer,
-    RpcServerConfig, RpcSubagentInfo, RpcSubagentStatus, RpcTodoItem, RpcTodoStatus,
-    SUPPORTED_INBOUND_METHODS, SessionBranchParams, SessionDeleteParams, SessionExportFormat,
-    SessionExportParams, SessionForkParams, SessionInfoParams, SessionLabelParams,
-    SessionListParams, SessionNewParams, SessionPinParams, SessionResumeParams,
-    SessionRewindParams, SessionTreeParams, ShakeParams, SteerParams, StreamingBehavior,
-    SubagentCancelParams, SubagentEvent, SubagentEventKind, SubagentFocusParams, SubagentId,
-    SubagentListParams, TextDeltaEvent, TodoClearParams, TodoItemId, TodoListParams, TodoSetParams,
-    TodoUpdateParams, ToolEndEvent, ToolProgressEvent, ToolStartEvent, TurnEndEvent,
+    METHOD_HOST_TOOL_INVOKE, METHOD_URI_READ, METHOD_URI_WRITE, MIN_ALLOWED_RPC_LINE_BYTES,
+    ModeSetParams, ModelListParams, ModelSetParams, NotesAddParams, NotesClearParams,
+    NotesListParams, NotesPinParams, NotesRemoveParams, PermissionRespondParams, PresetListParams,
+    PresetSetParams, PromptParams, PromptResult, ProviderId, RPC_PROTOCOL_VERSION,
+    RPC_REDACTION_SENTINEL, RetryParams, RpcApprovalId, RpcAuthLoginMode, RpcContext, RpcDialogId,
+    RpcDialogKind, RpcDialogResponse, RpcError, RpcErrorBody, RpcErrorCode, RpcEvent,
+    RpcEventPayload, RpcExecutionMode, RpcFrame, RpcHelloParams, RpcJobInfo, RpcJobStatus,
+    RpcPermissionOutcome, RpcPermissionPolicy, RpcRequest, RpcRequestId, RpcResponse,
+    RpcRuntimeHost, RpcSecretRedactor, RpcServer, RpcServerConfig, RpcSubagentInfo,
+    RpcSubagentStatus, RpcTodoItem, RpcTodoStatus, SUPPORTED_INBOUND_METHODS, SessionBranchParams,
+    SessionDeleteParams, SessionExportFormat, SessionExportParams, SessionForkParams,
+    SessionInfoParams, SessionLabelParams, SessionListParams, SessionNewParams, SessionPinParams,
+    SessionResumeParams, SessionRewindParams, SessionTreeParams, ShakeParams, SteerParams,
+    StreamingBehavior, SubagentCancelParams, SubagentEvent, SubagentEventKind, SubagentFocusParams,
+    SubagentId, SubagentListParams, TextDeltaEvent, TodoClearParams, TodoItemId, TodoListParams,
+    TodoSetParams, TodoUpdateParams, ToolEndEvent, ToolProgressEvent, ToolStartEvent, TurnEndEvent,
     TurnStartEvent, map_engine_event_to_rpc,
 };
 use serde::Serialize;
@@ -1002,7 +1002,9 @@ async fn subagent_jobs_and_brokered_auth_commands_never_expose_raw_credentials()
 #[tokio::test]
 async fn oversized_inbound_frame_is_rejected_without_breaking_subsequent_commands() {
     let host = Arc::new(InMemoryRpcHost::new());
-    let config = RpcServerConfig::default().with_max_line_bytes(256).unwrap();
+    let config = RpcServerConfig::default()
+        .with_max_line_bytes(MIN_ALLOWED_RPC_LINE_BYTES)
+        .unwrap();
     let (mut client, server_task) = RpcTestClient::spawn_server(host, config);
 
     let huge = format!(
@@ -2194,6 +2196,20 @@ fn engine_event_mapper_translates_all_variants_without_escalating_host_ui_to_per
                 body: "done".to_owned(),
             }),
             "dialog.request",
+        ),
+        (
+            EngineEvent::Warning {
+                code: "context_near_limit".to_owned(),
+                message: "approaching token budget".to_owned(),
+            },
+            "error",
+        ),
+        (
+            EngineEvent::Error {
+                code: "provider_disconnected".to_owned(),
+                message: "upstream stream terminated".to_owned(),
+            },
+            "error",
         ),
     ];
 

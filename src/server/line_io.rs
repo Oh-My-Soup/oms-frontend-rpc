@@ -20,14 +20,28 @@ use tokio::{
 
 use crate::{
     bridge::ReverseRpcTransport,
-    error::{MAX_EVENT_FILTER_NAMES, RpcError, RpcErrorBody, RpcErrorCode},
+    error::{
+        MAX_ACTIVE_DELTA_STREAMS, MAX_EVENT_FILTER_NAMES, MAX_RPC_METHOD_LEN, RpcError,
+        RpcErrorBody, RpcErrorCode,
+    },
     protocol::{
         ErrorEvent, RpcEvent, RpcEventPayload, RpcFrame, RpcRequest, RpcResponse, TextDeltaEvent,
         ThinkingDeltaEvent,
     },
-    redaction::RpcSecretRedactor,
+    redaction::{RPC_REDACTION_SENTINEL, RpcSecretRedactor},
     security::RpcEventEmitter,
 };
+
+/// Sanitize an untrusted method name before echoing it on an error or overflow response (`CS-37`).
+pub(super) fn sanitize_error_method(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw.len() <= MAX_RPC_METHOD_LEN
+        && !raw.bytes().any(|byte| byte < 0x20 || byte == 0x7F)
+    {
+        return raw.to_owned();
+    }
+    "invalid_method".to_owned()
+}
 
 /// Result of reading one physical line from the inbound RPC stream.
 #[derive(Debug, PartialEq)]
@@ -109,8 +123,7 @@ pub(super) fn parse_inbound_frame(trimmed: &str) -> Result<RpcFrame, Box<RpcResp
             let method = raw_value
                 .get("method")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
+                .map_or_else(|| "unknown".to_owned(), sanitize_error_method);
             Err(Box::new(RpcResponse::err(
                 id,
                 method,
@@ -261,23 +274,32 @@ impl OutboundWire {
     /// Send a redacted [`RpcResponse`] enforcing `max_line_bytes`.
     pub(super) async fn send_response(&self, response: RpcResponse) -> Result<(), RpcError> {
         let fallback_id = response.id.clone();
-        let fallback_method = response.method.clone();
+        let fallback_method = sanitize_error_method(&response.method);
         let frame = RpcFrame::Response(response);
         match self.encode_redacted_line(&frame) {
             Ok(line) => self.enqueue_line(line).await,
             Err(RpcError::FrameTooLarge { size, max }) => {
+                let message = format!(
+                    "outbound RPC response exceeded maximum line size ({size} > {max} bytes)"
+                );
                 let overflow = RpcFrame::Response(RpcResponse::err(
                     fallback_id,
                     fallback_method,
-                    RpcErrorBody::new(
-                        RpcErrorCode::FrameTooLarge,
-                        format!(
-                            "outbound RPC response exceeded maximum line size ({size} > {max} bytes)"
-                        ),
-                    ),
+                    RpcErrorBody::new(RpcErrorCode::FrameTooLarge, message.clone()),
                 ));
-                let fallback_line = self.encode_redacted_line(&overflow)?;
-                self.enqueue_line(fallback_line).await
+                match self.encode_redacted_line(&overflow) {
+                    Ok(fallback_line) => self.enqueue_line(fallback_line).await,
+                    Err(RpcError::FrameTooLarge { .. }) => {
+                        let minimal = RpcFrame::Response(RpcResponse::err(
+                            None,
+                            "frame",
+                            RpcErrorBody::new(RpcErrorCode::FrameTooLarge, message),
+                        ));
+                        let minimal_line = self.encode_redacted_line(&minimal)?;
+                        self.enqueue_line(minimal_line).await
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => Err(error),
         }
@@ -298,7 +320,7 @@ impl OutboundWire {
                     None,
                     DeltaStreamKind::Text,
                     &delta.delta,
-                ) {
+                )? {
                     if !safe_text.is_empty() {
                         self.send_single_event(
                             session_id,
@@ -319,7 +341,7 @@ impl OutboundWire {
                     Some(delta.run_id),
                     DeltaStreamKind::Thinking,
                     &delta.delta,
-                ) {
+                )? {
                     if !safe_text.is_empty() {
                         self.send_single_event(
                             session_id,
@@ -407,12 +429,12 @@ impl OutboundWire {
         run_id: Option<RunId>,
         kind: DeltaStreamKind,
         chunk: &str,
-    ) -> Option<String> {
+    ) -> Result<Option<String>, RpcError> {
         let Some(fresh_redactor) = self.redactor.fork_streaming() else {
-            return Some(chunk.to_owned());
+            return Ok(Some(RPC_REDACTION_SENTINEL.to_owned()));
         };
         if fresh_redactor.max_holdback_bytes() == 0 {
-            return Some(chunk.to_owned());
+            return Ok(Some(chunk.to_owned()));
         }
         let key = DeltaStreamKey {
             session_id,
@@ -420,6 +442,11 @@ impl OutboundWire {
             kind,
         };
         let mut streams = self.lock_deltas();
+        if !streams.contains_key(&key) && streams.len() >= MAX_ACTIVE_DELTA_STREAMS {
+            return Err(RpcError::limit_exceeded(format!(
+                "maximum concurrent active delta streams ({MAX_ACTIVE_DELTA_STREAMS}) reached"
+            )));
+        }
         let entry = streams.entry(key).or_insert_with(|| ActiveDeltaStream {
             redactor: fresh_redactor,
             run_id,
@@ -430,14 +457,14 @@ impl OutboundWire {
         }
         let safe_bytes = entry.redactor.push_chunk(chunk.as_bytes());
         if safe_bytes.is_empty() {
-            return None;
+            return Ok(None);
         }
         entry.utf8_tail.extend_from_slice(&safe_bytes);
         let emitted = take_valid_utf8_prefix(&mut entry.utf8_tail);
         if emitted.is_empty() {
-            None
+            Ok(None)
         } else {
-            Some(emitted)
+            Ok(Some(emitted))
         }
     }
 
@@ -620,5 +647,90 @@ mod tests {
         }
         assert_eq!(buf, Vec::<u8>::new());
         assert_eq!(assembled, emoji);
+    }
+
+    #[tokio::test]
+    async fn worst_case_overflow_fallbacks_fit_within_min_allowed_line_bytes() {
+        use crate::{error::MIN_ALLOWED_RPC_LINE_BYTES, ids::RpcRequestId};
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let wire = OutboundWire::new(tx, RpcSecretRedactor::empty(), MIN_ALLOWED_RPC_LINE_BYTES);
+
+        // Response with 128 quotes in `id` (256 JSON bytes) + huge `method` + huge payload.
+        let escaped_id = RpcRequestId::new("\"".repeat(128)).unwrap();
+        let huge_response = RpcResponse::ok(
+            Some(escaped_id),
+            "m".repeat(4096),
+            serde_json::json!({ "blob": "x".repeat(4096) }),
+        );
+        wire.send_response(huge_response).await.unwrap();
+        let resp_line = rx.recv().await.unwrap();
+        assert!(
+            resp_line.len() <= MIN_ALLOWED_RPC_LINE_BYTES,
+            "fallback response ({} bytes) exceeded MIN_ALLOWED_RPC_LINE_BYTES ({MIN_ALLOWED_RPC_LINE_BYTES})",
+            resp_line.len()
+        );
+        let parsed_resp: RpcFrame = serde_json::from_str(resp_line.trim()).unwrap();
+        match parsed_resp {
+            RpcFrame::Response(resp) => {
+                assert!(!resp.ok);
+                assert_eq!(resp.error.unwrap().code, RpcErrorCode::FrameTooLarge);
+            }
+            other => panic!("expected overflow response, got {other:?}"),
+        }
+
+        // Event overflow with u64::MAX seq and u64::MAX session_id.
+        wire.event_seq.store(u64::MAX - 2, Ordering::Relaxed);
+        wire.send_single_event(
+            Some(SessionId::new(u64::MAX)),
+            RpcEventPayload::TextDelta(TextDeltaEvent {
+                turn_id: TurnId::initial(),
+                delta: "y".repeat(4096),
+            }),
+        )
+        .await
+        .unwrap();
+        let event_line = rx.recv().await.unwrap();
+        assert!(
+            event_line.len() <= MIN_ALLOWED_RPC_LINE_BYTES,
+            "fallback event ({} bytes) exceeded MIN_ALLOWED_RPC_LINE_BYTES ({MIN_ALLOWED_RPC_LINE_BYTES})",
+            event_line.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_streams_enforces_max_active_delta_streams_cap_fail_closed() {
+        let redactor = RpcSecretRedactor::empty();
+        redactor
+            .protect_literal("cap-test", "secret-delta-stream-token")
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(1024);
+        let wire = OutboundWire::new(tx, redactor, 16 * 1024);
+
+        for turn_num in 1..=u64::try_from(MAX_ACTIVE_DELTA_STREAMS).unwrap() {
+            wire.send_event(
+                Some(SessionId::initial()),
+                RpcEventPayload::TextDelta(TextDeltaEvent {
+                    turn_id: TurnId::new(turn_num),
+                    delta: "secret-delta".to_owned(),
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        // One additional distinct un-flushed turn hits the explicit CS-37 cap.
+        let overflow_turn = TurnId::new(u64::try_from(MAX_ACTIVE_DELTA_STREAMS).unwrap() + 1);
+        let err = wire
+            .send_event(
+                Some(SessionId::initial()),
+                RpcEventPayload::TextDelta(TextDeltaEvent {
+                    turn_id: overflow_turn,
+                    delta: "secret-delta".to_owned(),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), RpcErrorCode::LimitExceeded);
     }
 }

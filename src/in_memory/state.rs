@@ -15,7 +15,6 @@ use crate::{
         RpcAuthProviderStatus, RpcExecutionMode, RpcJobInfo, RpcModelInfo, RpcSubagentInfo,
         RpcTodoItem,
     },
-    security::now_unix_ms,
 };
 
 #[derive(Debug, Clone)]
@@ -57,7 +56,12 @@ pub(super) struct StoredSession {
 }
 
 impl StoredSession {
-    pub(super) fn new(session_id: SessionId, model: String, label: Option<String>) -> Self {
+    pub(super) fn new(
+        session_id: SessionId,
+        model: String,
+        label: Option<String>,
+        now_unix_ms: u64,
+    ) -> Self {
         Self {
             session_id,
             branch_id: BranchId::initial(),
@@ -81,17 +85,21 @@ impl StoredSession {
             next_entry_id: 1,
             notes: Vec::new(),
             todos: Vec::new(),
-            updated_at_unix_ms: now_unix_ms(),
+            updated_at_unix_ms: now_unix_ms,
         }
     }
 
-    pub(super) fn append_entry(&mut self, role: &str, text: String) -> Result<u64, RpcError> {
+    pub(super) fn append_entry(
+        &mut self,
+        role: &str,
+        text: String,
+        now_unix_ms: u64,
+    ) -> Result<u64, RpcError> {
         let entry_id = self.next_entry_id;
         self.next_entry_id = self
             .next_entry_id
             .checked_add(1)
             .ok_or_else(|| RpcError::limit_exceeded("session entry ID counter overflowed"))?;
-        let now = now_unix_ms();
         self.entries.push(StoredEntry {
             entry_id,
             parent_entry_id: self.active_entry_id,
@@ -99,10 +107,10 @@ impl StoredSession {
             role: role.to_owned(),
             label: None,
             text,
-            created_at_unix_ms: now,
+            created_at_unix_ms: now_unix_ms,
         });
         self.active_entry_id = Some(entry_id);
-        self.updated_at_unix_ms = now;
+        self.updated_at_unix_ms = now_unix_ms;
         Ok(entry_id)
     }
 
@@ -130,13 +138,18 @@ pub(super) struct InMemoryState {
     pub(super) auth_rotation_counter: u64,
 }
 
-impl Default for InMemoryState {
-    fn default() -> Self {
+impl InMemoryState {
+    pub(super) fn new(initial_unix_ms: u64) -> Self {
         let initial_id = SessionId::initial();
         let mut sessions = BTreeMap::new();
         sessions.insert(
             initial_id,
-            StoredSession::new(initial_id, "gpt-5.4".to_owned(), Some("default".to_owned())),
+            StoredSession::new(
+                initial_id,
+                "gpt-5.4".to_owned(),
+                Some("default".to_owned()),
+                initial_unix_ms,
+            ),
         );
 
         let mut models = Vec::new();

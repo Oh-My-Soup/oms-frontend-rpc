@@ -15,8 +15,9 @@ pub const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 /// Absolute hard ceiling on configurable `max_line_bytes` (4 MiB, `CS-37`).
 pub const MAX_ALLOWED_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Minimum allowed configurable `max_line_bytes` (128 bytes).
-pub const MIN_ALLOWED_RPC_LINE_BYTES: usize = 128;
+/// Minimum allowed configurable `max_line_bytes` (512 bytes), sized strictly above worst-case
+/// error and overflow fallback frames (`CS-37`).
+pub const MIN_ALLOWED_RPC_LINE_BYTES: usize = 512;
 
 /// Maximum UTF-8 byte length for a request, dialog, approval, subagent, job, or todo identifier.
 pub const MAX_RPC_ID_LEN: usize = 128;
@@ -53,6 +54,12 @@ pub const MAX_PROMPT_ATTACHMENTS: usize = 64;
 
 /// Maximum number of queued outbound frames before applying backpressure (`CS-37`).
 pub const MAX_RPC_OUTBOUND_QUEUE: usize = 512;
+
+/// Maximum number of concurrent in-flight async command tasks per RPC connection (`CS-37`).
+pub const MAX_CONCURRENT_RPC_TASKS: usize = 128;
+
+/// Maximum number of concurrent buffered streaming delta streams tracked per connection (`CS-37`).
+pub const MAX_ACTIVE_DELTA_STREAMS: usize = 256;
 
 /// Default timeout awaiting a reverse RPC callback response from the embedding host.
 pub const DEFAULT_REVERSE_RPC_TIMEOUT: Duration = Duration::from_secs(30);

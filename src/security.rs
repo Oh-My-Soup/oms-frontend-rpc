@@ -15,15 +15,15 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, CapabilitySpec, ExecutionContextScope,
-    SessionId,
+    SessionId, SpeculationClass,
 };
-use oms_sdk::{SdkError, TrustedApprovalChannel};
+use oms_sdk::{Clock, SdkError, SystemClock, TrustedApprovalChannel};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -60,7 +60,9 @@ pub struct RpcPermissionPolicy {
     /// When `true` (default), high-risk destructive operations (`SecretUse`, networked
     /// `ProcessSpawn`, or `Delegate`) fail closed immediately before contacting the peer.
     pub block_high_risk_destructive: bool,
-    /// Optional context scope attached when `allow_always` is selected on low/medium operations.
+    /// Optional context scope attached when `allow_always` is selected on eligible operations
+    /// (low/medium severity, non-`Effectful` speculation, and non-`ProcessSpawn`/`SecretUse`/`Delegate`
+    /// capabilities per `R6`/`R13`/`R16`).
     pub scope_for_allow_always: Option<ExecutionContextScope>,
 }
 
@@ -76,12 +78,14 @@ impl Default for RpcPermissionPolicy {
 }
 
 struct PendingApprovalEntry {
+    token: u64,
     sender: oneshot::Sender<RpcPermissionOutcome>,
 }
 
 #[derive(Default)]
 struct PermissionGateState {
     closed_reason: Option<String>,
+    next_token: u64,
     pending: BTreeMap<RpcApprovalId, PendingApprovalEntry>,
 }
 
@@ -96,15 +100,27 @@ struct PermissionGateState {
 pub struct RpcPermissionGate {
     emitter: Arc<dyn RpcEventEmitter>,
     policy: RpcPermissionPolicy,
+    clock: Arc<dyn Clock>,
     state: Mutex<PermissionGateState>,
 }
 
 impl RpcPermissionGate {
     /// Create a new [`RpcPermissionGate`] writing `permission.request` events through `emitter`.
     pub fn new(emitter: Arc<dyn RpcEventEmitter>, policy: RpcPermissionPolicy) -> Self {
+        Self::with_clock(emitter, policy, Arc::new(SystemClock))
+    }
+
+    /// Create a new [`RpcPermissionGate`] with an explicit [`oms_sdk::Clock`] (for deterministic
+    /// timestamps in tests).
+    pub fn with_clock(
+        emitter: Arc<dyn RpcEventEmitter>,
+        policy: RpcPermissionPolicy,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
             emitter,
             policy,
+            clock,
             state: Mutex::new(PermissionGateState::default()),
         }
     }
@@ -205,14 +221,13 @@ impl RpcPermissionGate {
         None
     }
 
-    fn build_options(&self, severity: ApprovalSeverity) -> Vec<RpcPermissionOption> {
+    fn build_options(&self, request: &ApprovalRequest) -> Vec<RpcPermissionOption> {
         let mut options = vec![RpcPermissionOption {
             option_id: "allow_once".to_owned(),
             label: "Allow once".to_owned(),
             kind: RpcPermissionOptionKind::AllowOnce,
         }];
-        if matches!(severity, ApprovalSeverity::Low | ApprovalSeverity::Medium)
-            && self.policy.scope_for_allow_always.is_some()
+        if is_request_allow_always_eligible(request) && self.policy.scope_for_allow_always.is_some()
         {
             options.push(RpcPermissionOption {
                 option_id: "allow_always".to_owned(),
@@ -239,7 +254,7 @@ impl RpcPermissionGate {
         offered: &[RpcPermissionOption],
         outcome: RpcPermissionOutcome,
     ) -> ApprovalDecision {
-        let now = now_unix_ms();
+        let now = self.clock.now_unix_ms();
         match outcome {
             RpcPermissionOutcome::Cancelled { reason } => ApprovalDecision::Denied {
                 reason: reason.unwrap_or_else(|| "RPC permission prompt cancelled".to_owned()),
@@ -262,6 +277,14 @@ impl RpcPermissionGate {
                         decided_at_unix_ms: now,
                     },
                     RpcPermissionOptionKind::AllowAlways => {
+                        if !is_request_allow_always_eligible(request) {
+                            return ApprovalDecision::Denied {
+                                reason: "allow_always is not permitted for requested capabilities or speculation class (fail-closed)"
+                                    .to_owned(),
+                                hard_denial: false,
+                                decided_at_unix_ms: now,
+                            };
+                        }
                         if let Some(scope) = &self.policy.scope_for_allow_always {
                             ApprovalDecision::ApprovedForScope {
                                 binding: request.binding.clone(),
@@ -269,8 +292,10 @@ impl RpcPermissionGate {
                                 decided_at_unix_ms: now,
                             }
                         } else {
-                            ApprovalDecision::ApprovedOnce {
-                                binding: request.binding.clone(),
+                            ApprovalDecision::Denied {
+                                reason: "allow_always selected without configured execution context scope (fail-closed)"
+                                    .to_owned(),
+                                hard_denial: false,
                                 decided_at_unix_ms: now,
                             }
                         }
@@ -291,10 +316,57 @@ impl RpcPermissionGate {
     }
 }
 
+/// Returns `true` iff `request` is eligible to offer or grant `allow_always` (`ApprovedForScope`)
+/// under RFC-0001 §4.3 (`R6`, `R13`, `R16`).
+///
+/// `ApprovalSeverity::High`/`Critical`, `SpeculationClass::Effectful`, empty capability lists,
+/// and `ProcessSpawn` / `SecretUse` / `Delegate` capabilities are NEVER eligible.
+fn is_request_allow_always_eligible(request: &ApprovalRequest) -> bool {
+    if request.severity >= ApprovalSeverity::High {
+        return false;
+    }
+    if request.speculation_class == SpeculationClass::Effectful {
+        return false;
+    }
+    if request.requested_capabilities.is_empty() {
+        return false;
+    }
+    request.requested_capabilities.iter().all(|cap| match cap {
+        CapabilitySpec::FsRead { .. }
+        | CapabilitySpec::FsWrite { .. }
+        | CapabilitySpec::NetworkConnect { .. }
+        | CapabilitySpec::SessionRead { .. }
+        | CapabilitySpec::SessionAppend { .. }
+        | CapabilitySpec::ArtifactRead { .. } => true,
+        CapabilitySpec::ProcessSpawn { .. }
+        | CapabilitySpec::SecretUse { .. }
+        | CapabilitySpec::Delegate { .. } => false,
+    })
+}
+
+struct PendingApprovalGuard<'a> {
+    gate: &'a RpcPermissionGate,
+    approval_id: RpcApprovalId,
+    token: u64,
+}
+
+impl Drop for PendingApprovalGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock_state();
+        if state
+            .pending
+            .get(&self.approval_id)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            let _removed = state.pending.remove(&self.approval_id);
+        }
+    }
+}
+
 #[async_trait]
 impl TrustedApprovalChannel for RpcPermissionGate {
     async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
-        let now = now_unix_ms();
+        let now = self.clock.now_unix_ms();
 
         // 1. Block critical severity and high-risk destructive capabilities before touching wire.
         if let Some(reason) = self.high_risk_block_reason(&req) {
@@ -314,11 +386,11 @@ impl TrustedApprovalChannel for RpcPermissionGate {
             });
         };
 
-        let offered = self.build_options(req.severity);
+        let offered = self.build_options(&req);
         let (tx, rx) = oneshot::channel::<RpcPermissionOutcome>();
 
         // 3. Register pending entry under strict bound (`CS-37`) and closed check.
-        {
+        let entry_token = {
             let mut state = self.lock_state();
             if let Some(closed) = &state.closed_reason {
                 return Ok(ApprovalDecision::Denied {
@@ -345,10 +417,26 @@ impl TrustedApprovalChannel for RpcPermissionGate {
                     decided_at_unix_ms: now,
                 });
             }
-            state
-                .pending
-                .insert(approval_id.clone(), PendingApprovalEntry { sender: tx });
-        }
+            let Some(next_token) = state.next_token.checked_add(1) else {
+                return Ok(ApprovalDecision::Denied {
+                    reason: "approval correlation token overflowed (fail-closed)".to_owned(),
+                    hard_denial: false,
+                    decided_at_unix_ms: now,
+                });
+            };
+            let token = state.next_token;
+            state.next_token = next_token;
+            state.pending.insert(
+                approval_id.clone(),
+                PendingApprovalEntry { token, sender: tx },
+            );
+            token
+        };
+        let _pending_guard = PendingApprovalGuard {
+            gate: self,
+            approval_id: approval_id.clone(),
+            token: entry_token,
+        };
 
         // 4. Emit `permission.request` on the outbound wire.
         let wire_event = RpcEventPayload::PermissionRequest(PermissionRequestEvent {
@@ -363,11 +451,10 @@ impl TrustedApprovalChannel for RpcPermissionGate {
             .emit(Some(req.binding.session_id), wire_event)
             .await
         {
-            let _removed = self.lock_state().pending.remove(&approval_id);
             return Ok(ApprovalDecision::Denied {
                 reason: format!("failed to emit permission.request (fail-closed): {error}"),
                 hard_denial: false,
-                decided_at_unix_ms: now_unix_ms(),
+                decided_at_unix_ms: self.clock.now_unix_ms(),
             });
         }
 
@@ -378,16 +465,13 @@ impl TrustedApprovalChannel for RpcPermissionGate {
                 reason: "RPC permission request channel closed before response (fail-closed)"
                     .to_owned(),
                 hard_denial: false,
-                decided_at_unix_ms: now_unix_ms(),
+                decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
-            Err(_) => {
-                let _removed = self.lock_state().pending.remove(&approval_id);
-                Ok(ApprovalDecision::Denied {
-                    reason: "RPC permission request timed out (fail-closed)".to_owned(),
-                    hard_denial: false,
-                    decided_at_unix_ms: now_unix_ms(),
-                })
-            }
+            Err(_) => Ok(ApprovalDecision::Denied {
+                reason: "RPC permission request timed out (fail-closed)".to_owned(),
+                hard_denial: false,
+                decided_at_unix_ms: self.clock.now_unix_ms(),
+            }),
         }
     }
 }
@@ -466,6 +550,11 @@ impl DialogBroker {
             }
             state.pending.insert(dialog_id.clone(), tx);
         }
+        let mut pending_guard = PendingDialogGuard {
+            broker: self,
+            dialog_id: dialog_id.clone(),
+            active: true,
+        };
 
         let event = RpcEventPayload::DialogRequest(DialogRequestEvent {
             dialog_id: dialog_id.clone(),
@@ -476,20 +565,20 @@ impl DialogBroker {
             placeholder: prompt.placeholder,
             timeout_ms,
         });
-        if let Err(error) = self.emitter.emit(prompt.session_id, event).await {
-            let _removed = self.lock_state().pending.remove(&dialog_id);
-            return Err(error);
-        }
+        self.emitter.emit(prompt.session_id, event).await?;
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => Err(RpcError::cancelled(
-                "dialog closed before receiving response",
-            )),
-            Err(_) => {
-                let _removed = self.lock_state().pending.remove(&dialog_id);
-                Err(RpcError::timeout(format!("dialog `{dialog_id}` timed out")))
+            Ok(Ok(response)) => {
+                pending_guard.active = false;
+                Ok(response)
             }
+            Ok(Err(_)) => {
+                pending_guard.active = false;
+                Err(RpcError::cancelled(
+                    "dialog closed before receiving response",
+                ))
+            }
+            Err(_) => Err(RpcError::timeout(format!("dialog `{dialog_id}` timed out"))),
         }
     }
 
@@ -562,10 +651,180 @@ impl DialogBroker {
     }
 }
 
-pub(crate) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
+struct PendingDialogGuard<'a> {
+    broker: &'a DialogBroker,
+    dialog_id: RpcDialogId,
+    active: bool,
+}
+
+impl Drop for PendingDialogGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _removed = self.broker.lock_state().pending.remove(&self.dialog_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{
+        ArtifactDigest, AuthorizationBinding, BranchId, CapabilityEpoch, ContentDigest,
+        FsConstraints, LeaseEpoch, LogicalCallId, PolicyEpoch, ResourceHandleId, SecretHandleId,
+    };
+    use oms_sdk::FixedClock;
+
+    use super::*;
+
+    struct NoopEmitter;
+
+    #[async_trait]
+    impl RpcEventEmitter for NoopEmitter {
+        async fn emit(
+            &self,
+            _session_id: Option<SessionId>,
+            _payload: RpcEventPayload,
+        ) -> Result<(), RpcError> {
+            Ok(())
+        }
+    }
+
+    fn make_request(
+        severity: ApprovalSeverity,
+        capabilities: Vec<CapabilitySpec>,
+        speculation_class: SpeculationClass,
+    ) -> ApprovalRequest {
+        ApprovalRequest {
+            approval_id: "appr-unit".to_owned(),
+            severity,
+            summary: "unit test approval".to_owned(),
+            requested_capabilities: capabilities,
+            binding: AuthorizationBinding {
+                module_digest: ArtifactDigest::sha256_of(b"mod"),
+                tool_id: "tool".to_owned(),
+                finalized_op_digest: ContentDigest::sha256_of(b"op"),
+                resolved_resource_ids: vec![ResourceHandleId::new("ws").unwrap()],
+                logical_call_id: LogicalCallId::initial(),
+                session_id: SessionId::initial(),
+                branch_id: BranchId::initial(),
+                lease_epoch: LeaseEpoch::initial(),
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            },
+            speculation_class,
+        }
+    }
+
+    #[test]
+    fn allow_always_without_scope_or_on_ineligible_request_fails_closed_to_denied() {
+        let clock = Arc::new(FixedClock::new(1_700_000_000_123));
+        let gate_no_scope = RpcPermissionGate::with_clock(
+            Arc::new(NoopEmitter),
+            RpcPermissionPolicy {
+                scope_for_allow_always: None,
+                ..RpcPermissionPolicy::default()
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        let low_fs_read = make_request(
+            ApprovalSeverity::Low,
+            vec![CapabilitySpec::FsRead {
+                root_handle: ResourceHandleId::new("ws").unwrap(),
+                subpath: None,
+                constraints: FsConstraints::default(),
+            }],
+            SpeculationClass::None,
+        );
+        let forged_options = vec![RpcPermissionOption {
+            option_id: "allow_always".to_owned(),
+            label: "Allow for scope".to_owned(),
+            kind: RpcPermissionOptionKind::AllowAlways,
+        }];
+        let decision = gate_no_scope.evaluate_outcome(
+            &low_fs_read,
+            &forged_options,
+            RpcPermissionOutcome::Selected {
+                option_id: "allow_always".to_owned(),
+            },
+        );
+        assert!(matches!(
+            decision,
+            ApprovalDecision::Denied {
+                hard_denial: false,
+                decided_at_unix_ms: 1_700_000_000_123,
+                ..
+            }
+        ));
+
+        let gate_with_scope = RpcPermissionGate::with_clock(
+            Arc::new(NoopEmitter),
+            RpcPermissionPolicy {
+                block_high_risk_destructive: false,
+                scope_for_allow_always: Some(ExecutionContextScope::UserGlobal),
+                ..RpcPermissionPolicy::default()
+            },
+            clock,
+        );
+        let ineligible_cases = [
+            make_request(
+                ApprovalSeverity::Low,
+                vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                    allow_network: false,
+                }],
+                SpeculationClass::None,
+            ),
+            make_request(
+                ApprovalSeverity::Low,
+                vec![CapabilitySpec::FsRead {
+                    root_handle: ResourceHandleId::new("ws").unwrap(),
+                    subpath: None,
+                    constraints: FsConstraints::default(),
+                }],
+                SpeculationClass::Effectful,
+            ),
+            make_request(
+                ApprovalSeverity::Low,
+                vec![CapabilitySpec::SecretUse {
+                    secret_handle: SecretHandleId::new("sec-1").unwrap(),
+                    destination_origin: "https://example.invalid".to_owned(),
+                    operation: "get".to_owned(),
+                }],
+                SpeculationClass::None,
+            ),
+            make_request(
+                ApprovalSeverity::Low,
+                vec![CapabilitySpec::Delegate {
+                    delegatable: Vec::new(),
+                    max_depth: 1,
+                }],
+                SpeculationClass::None,
+            ),
+        ];
+        for req in ineligible_cases {
+            let offered = gate_with_scope.build_options(&req);
+            assert!(
+                !offered
+                    .iter()
+                    .any(|opt| opt.kind == RpcPermissionOptionKind::AllowAlways),
+                "allow_always must not be offered for {req:?}"
+            );
+            let evaluated = gate_with_scope.evaluate_outcome(
+                &req,
+                &forged_options,
+                RpcPermissionOutcome::Selected {
+                    option_id: "allow_always".to_owned(),
+                },
+            );
+            assert!(
+                matches!(
+                    evaluated,
+                    ApprovalDecision::Denied {
+                        decided_at_unix_ms: 1_700_000_000_123,
+                        ..
+                    }
+                ),
+                "allow_always must fail closed for {req:?}, got {evaluated:?}"
+            );
+        }
+    }
 }

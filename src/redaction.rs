@@ -101,7 +101,7 @@ const SAFE_METADATA_FIELD_NAMES: &[&str] = &[
 /// Implements a custom [`fmt::Debug`] that NEVER prints registered literal secrets (`CS-54`).
 #[derive(Clone)]
 pub struct RpcSecretRedactor {
-    literal_redactor: Option<StreamingLiteralRedactor>,
+    literal_redactor: Result<StreamingLiteralRedactor, RedactorError>,
 }
 
 impl Default for RpcSecretRedactor {
@@ -112,18 +112,23 @@ impl Default for RpcSecretRedactor {
 
 impl fmt::Debug for RpcSecretRedactor {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RpcSecretRedactor")
-            .field("literal_redactor", &self.literal_redactor)
-            .finish()
+        let mut builder = formatter.debug_struct("RpcSecretRedactor");
+        match &self.literal_redactor {
+            Ok(redactor) => {
+                builder.field("literal_redactor", redactor);
+            }
+            Err(error) => {
+                builder.field("literal_redactor_error", error);
+            }
+        }
+        builder.finish()
     }
 }
 
 impl RpcSecretRedactor {
     /// Construct a redactor with built-in pattern scrubbing and zero registered literal secrets.
     pub fn empty() -> Self {
-        let literal_redactor =
-            StreamingLiteralRedactor::new(Vec::new(), DEFAULT_MAX_PATTERN_BYTES).ok();
+        let literal_redactor = StreamingLiteralRedactor::new(Vec::new(), DEFAULT_MAX_PATTERN_BYTES);
         Self { literal_redactor }
     }
 
@@ -131,7 +136,7 @@ impl RpcSecretRedactor {
     /// `oms-runtime` so newly registered runtime secrets immediately apply to RPC output.
     pub const fn from_streaming(literal_redactor: StreamingLiteralRedactor) -> Self {
         Self {
-            literal_redactor: Some(literal_redactor),
+            literal_redactor: Ok(literal_redactor),
         }
     }
 
@@ -145,16 +150,16 @@ impl RpcSecretRedactor {
             .max(DEFAULT_MAX_PATTERN_BYTES);
         let literal_redactor = StreamingLiteralRedactor::new(secrets, max_len)?;
         Ok(Self {
-            literal_redactor: Some(literal_redactor),
+            literal_redactor: Ok(literal_redactor),
         })
     }
 
     /// Register an additional runtime secret literal dynamically (`CS-55`).
     pub fn protect_secret(&self, secret: ProtectedSecret) -> Result<(), RedactorError> {
-        if let Some(redactor) = &self.literal_redactor {
-            redactor.protect(secret)?;
+        match &self.literal_redactor {
+            Ok(redactor) => redactor.protect(secret),
+            Err(error) => Err(error.clone()),
         }
-        Ok(())
     }
 
     /// Convenience helper registering a UTF-8 secret literal with [`RPC_REDACTION_SENTINEL`].
@@ -178,22 +183,24 @@ impl RpcSecretRedactor {
     /// Fork a fresh streaming literal redactor sharing the live rule set for chunk-split delta
     /// streams (`text.delta`, `thinking.delta`).
     pub fn fork_streaming(&self) -> Option<StreamingLiteralRedactor> {
-        self.literal_redactor.clone()
+        self.literal_redactor.as_ref().ok().cloned()
     }
 
     /// Scrub registered literals, PEM private keys, Bearer tokens, known API key prefixes, and
     /// inline credential assignments from `input`.
     pub fn redact_str(&self, input: &str) -> String {
-        if let Some(redactor) = &self.literal_redactor {
-            let after_literals_bytes = redactor.redact_bytes(input.as_bytes());
-            let after_literals = String::from_utf8_lossy(&after_literals_bytes);
-            redact_patterns(&after_literals)
-        } else {
-            redact_patterns(input)
+        match &self.literal_redactor {
+            Ok(redactor) => {
+                let after_literals_bytes = redactor.redact_bytes(input.as_bytes());
+                let after_literals = String::from_utf8_lossy(&after_literals_bytes);
+                redact_patterns(&after_literals)
+            }
+            // Fail closed if the underlying literal redactor failed to initialize (`CS-34`).
+            Err(_) => RPC_REDACTION_SENTINEL.to_owned(),
         }
     }
 
-    /// Recursively scrub strings and sensitive object fields in a JSON value in place.
+    /// Recursively scrub strings, object keys, and sensitive object fields in a JSON value in place.
     pub fn redact_json(&self, value: &mut Value) {
         self.redact_json_depth(value, 0);
     }
@@ -216,20 +223,34 @@ impl RpcSecretRedactor {
                 }
             }
             Value::Object(map) => {
-                for (key, entry) in map.iter_mut() {
-                    if is_sensitive_json_key(key) {
-                        if let Value::String(secret_val) = entry {
-                            if !secret_val.is_empty() && secret_val != RPC_REDACTION_SENTINEL {
-                                RPC_REDACTION_SENTINEL.clone_into(secret_val);
-                            }
-                        } else {
-                            self.redact_json_depth(entry, next_depth);
-                        }
+                let entries = std::mem::take(map);
+                let mut scrubbed = serde_json::Map::with_capacity(entries.len());
+                for (key, mut entry) in entries {
+                    let sensitive_raw = is_sensitive_json_key(&key);
+                    let redacted_key = self.redact_str(&key);
+                    if sensitive_raw || is_sensitive_json_key(&redacted_key) {
+                        scrub_sensitive_json_value(&mut entry);
                     } else {
-                        self.redact_json_depth(entry, next_depth);
+                        self.redact_json_depth(&mut entry, next_depth);
                     }
+                    scrubbed.insert(redacted_key, entry);
                 }
+                *map = scrubbed;
             }
+        }
+    }
+}
+
+fn scrub_sensitive_json_value(entry: &mut Value) {
+    match entry {
+        Value::Null => {}
+        Value::String(secret_val) => {
+            if !secret_val.is_empty() && secret_val != RPC_REDACTION_SENTINEL {
+                RPC_REDACTION_SENTINEL.clone_into(secret_val);
+            }
+        }
+        Value::Bool(_) | Value::Number(_) | Value::Array(_) | Value::Object(_) => {
+            *entry = Value::String(RPC_REDACTION_SENTINEL.to_owned());
         }
     }
 }
@@ -400,6 +421,13 @@ fn match_known_secret_prefix(text: &str) -> Option<usize> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum ValueQuote {
+    None,
+    Plain(u8),
+    Escaped(u8),
+}
+
 fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usize, usize)> {
     if let Some(prev) = prev_byte {
         if prev.is_ascii_alphanumeric() {
@@ -429,9 +457,18 @@ fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usiz
     }
     let (key, mut consumed) = matched_key?;
 
+    // Allow closing quotes on JSON/quoted keys (e.g. `"access_token": "..."` or
+    // `\"access_token\":\"...\"` inside serialized JSON strings).
     let after_key = text.get(consumed..)?;
-    let trimmed_ws = after_key.trim_start_matches([' ', '\t']);
-    consumed = consumed.saturating_add(after_key.len().saturating_sub(trimmed_ws.len()));
+    if after_key.starts_with("\\\"") || after_key.starts_with("\\'") {
+        consumed = consumed.saturating_add(2);
+    } else if after_key.starts_with('"') || after_key.starts_with('\'') {
+        consumed = consumed.saturating_add(1);
+    }
+
+    let after_quote = text.get(consumed..)?;
+    let trimmed_ws = after_quote.trim_start_matches([' ', '\t']);
+    consumed = consumed.saturating_add(after_quote.len().saturating_sub(trimmed_ws.len()));
 
     let sep = trimmed_ws.as_bytes().first().copied()?;
     if sep != b'=' && sep != b':' {
@@ -443,12 +480,18 @@ fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usiz
     let trimmed_val_ws = after_sep.trim_start_matches([' ', '\t']);
     consumed = consumed.saturating_add(after_sep.len().saturating_sub(trimmed_val_ws.len()));
 
-    let quote = match text.as_bytes().get(consumed).copied() {
-        Some(byte @ (b'"' | b'\'')) => {
-            consumed = consumed.saturating_add(1);
-            Some(byte)
-        }
-        _ => None,
+    let remaining_val = text.get(consumed..)?;
+    let quote = if remaining_val.starts_with("\\\"") {
+        consumed = consumed.saturating_add(2);
+        ValueQuote::Escaped(b'"')
+    } else if remaining_val.starts_with("\\'") {
+        consumed = consumed.saturating_add(2);
+        ValueQuote::Escaped(b'\'')
+    } else if let Some(byte @ (b'"' | b'\'')) = remaining_val.as_bytes().first().copied() {
+        consumed = consumed.saturating_add(1);
+        ValueQuote::Plain(byte)
+    } else {
+        ValueQuote::None
     };
 
     let val_start = text.get(consumed..)?;
@@ -456,19 +499,155 @@ fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usiz
         return None;
     }
 
-    let val_len = match quote {
-        Some(quote_byte) => val_start
-            .bytes()
-            .take_while(|&byte| byte != quote_byte && !matches!(byte, b'\r' | b'\n'))
-            .count(),
-        None if matches!(key, "authorization" | "proxy-authorization") => val_start
-            .bytes()
-            .take_while(|&byte| !matches!(byte, b'\r' | b'\n' | b',' | b';' | b'}' | b']'))
-            .count(),
-        None => take_token_len(val_start),
-    };
+    match quote {
+        ValueQuote::Plain(quote_byte) => {
+            let val_len = scan_plain_quoted_len(val_start, quote_byte);
+            (val_len >= 1).then_some((consumed, val_len))
+        }
+        ValueQuote::Escaped(quote_byte) => {
+            let val_len = scan_escaped_quoted_len(val_start, quote_byte);
+            (val_len >= 1).then_some((consumed, val_len))
+        }
+        ValueQuote::None => {
+            if let Some(container_len) = balanced_json_container_len(val_start) {
+                return Some((consumed, container_len));
+            }
+            let val_len = if matches!(key, "authorization" | "proxy-authorization") {
+                val_start
+                    .bytes()
+                    .take_while(|&byte| !matches!(byte, b'\r' | b'\n' | b',' | b';' | b'}' | b']'))
+                    .count()
+            } else {
+                take_token_len(val_start)
+            };
+            if val_start.get(..val_len) == Some("null") {
+                return None;
+            }
+            (val_len >= 4).then_some((consumed, val_len))
+        }
+    }
+}
 
-    (val_len >= 4).then_some((consumed, val_len))
+fn scan_plain_quoted_len(val_start: &str, quote_byte: u8) -> usize {
+    let bytes = val_start.as_bytes();
+    let mut idx = 0usize;
+    while let Some(&byte) = bytes.get(idx) {
+        if byte == quote_byte || matches!(byte, b'\r' | b'\n') {
+            break;
+        }
+        if byte == b'\\' {
+            if let Some(&next) = bytes.get(idx.saturating_add(1)) {
+                if next.is_ascii() && !matches!(next, b'\r' | b'\n') {
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    idx
+}
+
+fn scan_escaped_quoted_len(val_start: &str, quote_byte: u8) -> usize {
+    let bytes = val_start.as_bytes();
+    let mut idx = 0usize;
+    while let Some(&byte) = bytes.get(idx) {
+        if matches!(byte, b'\r' | b'\n') {
+            break;
+        }
+        if byte == b'\\' {
+            if bytes.get(idx.saturating_add(1)) == Some(&quote_byte) {
+                break;
+            }
+            if let Some(&next) = bytes.get(idx.saturating_add(1)) {
+                if next.is_ascii() && !matches!(next, b'\r' | b'\n') {
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    idx
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerQuote {
+    None,
+    Plain,
+    Escaped,
+}
+
+fn balanced_json_container_len(val_start: &str) -> Option<usize> {
+    let bytes = val_start.as_bytes();
+    let first = bytes.first().copied()?;
+    if !matches!(first, b'{' | b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote = ContainerQuote::None;
+    let mut idx = 0usize;
+    while let Some(&byte) = bytes.get(idx) {
+        if matches!(byte, b'\r' | b'\n') {
+            return None;
+        }
+        match quote {
+            ContainerQuote::Plain => {
+                if byte == b'\\' {
+                    if let Some(&next) = bytes.get(idx.saturating_add(1)) {
+                        if next.is_ascii() && !matches!(next, b'\r' | b'\n') {
+                            idx = idx.saturating_add(2);
+                            continue;
+                        }
+                    }
+                } else if byte == b'"' {
+                    quote = ContainerQuote::None;
+                }
+                idx = idx.saturating_add(1);
+            }
+            ContainerQuote::Escaped => {
+                if byte == b'\\' {
+                    if bytes.get(idx.saturating_add(1)) == Some(&b'"') {
+                        quote = ContainerQuote::None;
+                        idx = idx.saturating_add(2);
+                        continue;
+                    }
+                    if let Some(&next) = bytes.get(idx.saturating_add(1)) {
+                        if next.is_ascii() && !matches!(next, b'\r' | b'\n') {
+                            idx = idx.saturating_add(2);
+                            continue;
+                        }
+                    }
+                }
+                idx = idx.saturating_add(1);
+            }
+            ContainerQuote::None => {
+                if byte == b'\\' && bytes.get(idx.saturating_add(1)) == Some(&b'"') {
+                    quote = ContainerQuote::Escaped;
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                match byte {
+                    b'"' => quote = ContainerQuote::Plain,
+                    b'{' | b'[' => {
+                        depth = depth.checked_add(1)?;
+                        if depth > MAX_JSON_REDACTION_DEPTH {
+                            return None;
+                        }
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 {
+                            return idx.checked_add(1);
+                        }
+                    }
+                    _ => {}
+                }
+                idx = idx.saturating_add(1);
+            }
+        }
+    }
+    None
 }
 
 fn take_token_len(text: &str) -> usize {
@@ -506,5 +685,92 @@ mod tests {
         let serialized = serde_json::to_string(&nested).unwrap();
         assert!(!serialized.contains("deep-leaf-value"));
         assert!(serialized.contains(RPC_REDACTION_SENTINEL));
+    }
+
+    #[test]
+    fn serialized_json_and_quoted_sensitive_assignments_are_scrubbed_inside_strings() {
+        let redactor = RpcSecretRedactor::empty();
+        let cases = [
+            (
+                r#"{"access_token":"raw-secret-123456"}"#,
+                "raw-secret-123456",
+            ),
+            (r#"{"password": "hunter2"}"#, "hunter2"),
+            (r#"{"password": "raw"}"#, "raw"),
+            (r#"{"password": 12345678}"#, "12345678"),
+            (r#"{"api_key": {"value": "raw"}, "safe": "ok"}"#, "raw"),
+            (r#"{"token": ["raw", "secret"], "safe": "ok"}"#, "raw"),
+            (
+                r#"{\"access_token\":\"nested-raw-secret\"}"#,
+                "nested-raw-secret",
+            ),
+            (
+                r#"{\"api_key\": {\"value\": \"escaped-raw\"}}"#,
+                "escaped-raw",
+            ),
+            (
+                "{'api_key': 'single-quoted-secret'}",
+                "single-quoted-secret",
+            ),
+        ];
+        for (input, forbidden) in cases {
+            let scrubbed = redactor.redact_str(input);
+            assert!(
+                !scrubbed.contains(forbidden),
+                "secret `{forbidden}` leaked in `{scrubbed}` (from `{input}`)"
+            );
+            assert!(
+                scrubbed.contains(RPC_REDACTION_SENTINEL),
+                "expected sentinel in `{scrubbed}` (from `{input}`)"
+            );
+            // Redaction must be idempotent.
+            assert_eq!(redactor.redact_str(&scrubbed), scrubbed);
+        }
+
+        // Safe metadata and explicit JSON null values remain intact.
+        let safe = r#"{"secret_handle":"sec-openai-1","estimated_tokens":42,"password":null}"#;
+        assert_eq!(redactor.redact_str(safe), safe);
+    }
+
+    #[test]
+    fn json_redaction_scrubs_object_keys_and_non_string_sensitive_values() {
+        let redactor = RpcSecretRedactor::empty();
+        redactor
+            .protect_literal("custom-key", "custom-literal-secret-key")
+            .unwrap();
+
+        let mut payload = json!({
+            "sk-live-secretkey0123456789": "entry-value",
+            "custom-literal-secret-key": "literal-entry",
+            "password": 12_345_678,
+            "api_key": { "value": "raw-nested" },
+            "token": ["raw-item", 99],
+            "secret": true,
+            "access_token": null,
+            "secret_handle": "sec-openai-1",
+            "estimated_tokens": 42
+        });
+        redactor.redact_json(&mut payload);
+
+        let serialized = serde_json::to_string(&payload).unwrap();
+        for forbidden in [
+            "sk-live-secretkey0123456789",
+            "custom-literal-secret-key",
+            "12345678",
+            "raw-nested",
+            "raw-item",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "forbidden fragment `{forbidden}` leaked in `{serialized}`"
+            );
+        }
+        assert_eq!(payload["password"], RPC_REDACTION_SENTINEL);
+        assert_eq!(payload["api_key"], RPC_REDACTION_SENTINEL);
+        assert_eq!(payload["token"], RPC_REDACTION_SENTINEL);
+        assert_eq!(payload["secret"], RPC_REDACTION_SENTINEL);
+        assert_eq!(payload["access_token"], Value::Null);
+        assert_eq!(payload["secret_handle"], "sec-openai-1");
+        assert_eq!(payload["estimated_tokens"], 42);
     }
 }

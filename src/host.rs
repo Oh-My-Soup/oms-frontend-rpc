@@ -7,6 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use oms_contracts::{ApprovalDecision, ApprovalRequest, EngineEvent, SessionId};
 use oms_sdk::{SdkError, TrustedApprovalChannel};
+use serde_json::Value;
 
 use crate::{
     bridge::{HostToolRegistry, HostUriRegistry, ReverseRpcBridge},
@@ -36,6 +37,7 @@ use crate::{
         TodoListResult, TodoSetParams, TodoSetResult, TodoUpdateParams, TodoUpdateResult,
         map_engine_event_to_rpc,
     },
+    redaction::RpcSecretRedactor,
     security::{DialogBroker, DialogPrompt, RpcEventEmitter, RpcPermissionGate},
 };
 
@@ -50,6 +52,7 @@ pub struct RpcContext {
     uri_registry: Arc<HostUriRegistry>,
     dialog_broker: Arc<DialogBroker>,
     permission_gate: Arc<RpcPermissionGate>,
+    redactor: RpcSecretRedactor,
 }
 
 impl RpcContext {
@@ -61,6 +64,7 @@ impl RpcContext {
         uri_registry: Arc<HostUriRegistry>,
         dialog_broker: Arc<DialogBroker>,
         permission_gate: Arc<RpcPermissionGate>,
+        redactor: RpcSecretRedactor,
     ) -> Self {
         Self {
             emitter,
@@ -69,7 +73,18 @@ impl RpcContext {
             uri_registry,
             dialog_broker,
             permission_gate,
+            redactor,
         }
+    }
+
+    /// Scrub registered literals and secret patterns using the server's active [`RpcSecretRedactor`].
+    pub fn redact_str(&self, input: &str) -> String {
+        self.redactor.redact_str(input)
+    }
+
+    /// Recursively scrub secret literals, patterns, keys, and sensitive fields from a JSON value.
+    pub fn redact_json(&self, value: &mut Value) {
+        self.redactor.redact_json(value);
     }
 
     /// Emit a structured [`RpcEventPayload`] onto the outbound JSON-line stream.
