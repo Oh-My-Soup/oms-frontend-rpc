@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -106,24 +106,60 @@ impl RpcServerConfig {
     }
 }
 
-/// Active turn completion flag tracked per session key so concurrent turns do not collide.
+/// Reference-counted active turn slot tracked per session key so concurrent turn and
+/// streaming-behavior prompt tasks keep the session busy until every in-flight task completes.
 struct TurnSlot {
-    finished: AtomicBool,
+    active_tasks: AtomicUsize,
 }
 
 impl TurnSlot {
     const fn new() -> Self {
         Self {
-            finished: AtomicBool::new(false),
+            active_tasks: AtomicUsize::new(0),
         }
     }
 
-    fn mark_finished(&self) {
-        self.finished.store(true, Ordering::Release);
+    fn acquire(self: &Arc<Self>) -> Result<TurnSlotGuard, RpcError> {
+        self.active_tasks
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                count.checked_add(1)
+            })
+            .map_err(|_| RpcError::limit_exceeded("active turn counter overflowed"))?;
+        Ok(TurnSlotGuard {
+            slot: Arc::clone(self),
+        })
     }
 
     fn is_finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
+        self.active_tasks.load(Ordering::Acquire) == 0
+    }
+
+    fn is_sole_active(&self) -> bool {
+        self.active_tasks.load(Ordering::Acquire) == 1
+    }
+
+    fn release(&self) {
+        let _previous =
+            self.active_tasks
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    count.checked_sub(1)
+                });
+    }
+}
+
+struct TurnSlotGuard {
+    slot: Arc<TurnSlot>,
+}
+
+impl TurnSlotGuard {
+    fn is_sole_active(&self) -> bool {
+        self.slot.is_sole_active()
+    }
+}
+
+impl Drop for TurnSlotGuard {
+    fn drop(&mut self) {
+        self.slot.release();
     }
 }
 

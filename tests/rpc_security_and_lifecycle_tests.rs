@@ -18,18 +18,21 @@ use oms_contracts::{
     SpeculationClass, TurnId,
 };
 use oms_frontend_rpc::{
-    AuthLoginParams, CompactParams, CompactResult, ConfigGetParams, ConfigSetParams, DialogBroker,
-    DialogPrompt, HostToolDefinition, HostToolInvokeParams, HostToolName, HostToolRegisterParams,
-    HostToolRegistry, HostToolUnregisterParams, HostUriRegisterParams, HostUriRegistry,
-    HostUriScheme, HostUriSchemeDefinition, HostUriUnregisterParams, InMemoryRpcHost,
-    MAX_CONCURRENT_RPC_TASKS, MIN_ALLOWED_RPC_LINE_BYTES, NotesAddParams, PermissionRespondParams,
-    PromptParams, PromptResult, ProviderId, RPC_REDACTION_SENTINEL, RetryParams, RetryResult,
-    ReverseRpcBridge, ReverseRpcTransport, RpcApprovalId, RpcAuthLoginMode, RpcContext,
-    RpcDialogKind, RpcError, RpcErrorCode, RpcEvent, RpcEventEmitter, RpcEventPayload, RpcFrame,
-    RpcPermissionGate, RpcPermissionOutcome, RpcPermissionPolicy, RpcRequest, RpcRequestId,
-    RpcResponse, RpcRuntimeHost, RpcSecretRedactor, RpcServer, RpcServerConfig,
+    AuthLoginParams, CompactParams, CompactResult, ConfigGetParams, ConfigSetParams,
+    ConfigSetResult, DialogBroker, DialogPrompt, HostToolDefinition, HostToolInvokeParams,
+    HostToolName, HostToolRegisterParams, HostToolRegistry, HostToolUnregisterParams,
+    HostUriRegisterParams, HostUriRegistry, HostUriScheme, HostUriSchemeDefinition,
+    HostUriUnregisterParams, InMemoryRpcHost, MAX_ACTIVE_DELTA_STREAMS, MAX_CONCURRENT_RPC_TASKS,
+    MIN_ALLOWED_RPC_LINE_BYTES, NotesAddParams, PermissionRespondParams, PromptParams,
+    PromptResult, ProviderId, RPC_REDACTION_SENTINEL, RetryParams, RetryResult, ReverseRpcBridge,
+    ReverseRpcTransport, RpcApprovalId, RpcAuthLoginMode, RpcContext, RpcDialogKind, RpcError,
+    RpcErrorCode, RpcEvent, RpcEventEmitter, RpcEventPayload, RpcFrame, RpcPermissionGate,
+    RpcPermissionOutcome, RpcPermissionPolicy, RpcRequest, RpcRequestId, RpcResponse,
+    RpcRuntimeHost, RpcSecretRedactor, RpcServer, RpcServerConfig, SessionBranchParams,
     SessionExportFormat, SessionExportParams, SessionInfoParams, SessionInfoResult,
-    SessionListParams, SessionNewParams, SessionNewResult, TurnEndEvent, TurnStartEvent,
+    SessionListParams, SessionNewParams, SessionNewResult, SessionTreeParams, StreamingBehavior,
+    SubagentEvent, SubagentEventKind, SubagentId, TextDeltaEvent, ThinkingDeltaEvent, TurnEndEvent,
+    TurnStartEvent,
 };
 use oms_sdk::{Clock, FixedClock, TrustedApprovalChannel};
 use serde::Serialize;
@@ -380,16 +383,37 @@ async fn wire_redaction_scrubs_quoted_json_secrets_object_keys_and_non_string_va
     let host = Arc::new(InMemoryRpcHost::new());
     let (mut client, server_task) = RpcTestClient::spawn_server(host, config);
 
-    // Seed config entries with secret keys and non-string sensitive values.
-    for (key, value) in [
-        ("sk-live-mapkeysecret0123456789", json!("ok")),
-        ("literal-map-key-secret-99", json!("ok")),
-        ("db.password", json!(12_345_678)),
-        ("service.api_key", json!({ "value": "nested-raw-secret" })),
-        ("oauth.token", json!(["array-raw-secret"])),
+    // Seed config entries with secret keys and non-string sensitive values, verifying every
+    // outbound `config.set` response frame is scrubbed before wire transmission.
+    for (key, value, forbidden_fragments, expect_redacted_value) in [
+        (
+            "sk-live-mapkeysecret0123456789",
+            json!("ok"),
+            vec!["sk-live-mapkeysecret0123456789"],
+            false,
+        ),
+        (
+            "literal-map-key-secret-99",
+            json!("ok"),
+            vec!["literal-map-key-secret-99"],
+            false,
+        ),
+        ("db.password", json!(12_345_678), vec!["12345678"], true),
+        (
+            "service.api_key",
+            json!({ "value": "nested-raw-secret" }),
+            vec!["nested-raw-secret"],
+            true,
+        ),
+        (
+            "oauth.token",
+            json!(["array-raw-secret"]),
+            vec!["array-raw-secret"],
+            true,
+        ),
     ] {
-        let (set_resp, _) = client
-            .call(
+        let set_id = client
+            .send_request(
                 "config.set",
                 &ConfigSetParams {
                     key: key.to_owned(),
@@ -397,7 +421,24 @@ async fn wire_redaction_scrubs_quoted_json_secrets_object_keys_and_non_string_va
                 },
             )
             .await;
-        assert!(set_resp.ok);
+        let raw_set_line = client.read_raw_line().await.unwrap();
+        for forbidden in forbidden_fragments {
+            assert!(
+                !raw_set_line.contains(forbidden),
+                "forbidden secret `{forbidden}` leaked in config.set wire frame:\n{raw_set_line}"
+            );
+        }
+        let parsed_set: RpcFrame = serde_json::from_str(raw_set_line.trim()).unwrap();
+        match parsed_set {
+            RpcFrame::Response(resp) => {
+                assert_eq!(resp.id.as_ref(), Some(&set_id));
+                assert!(resp.ok);
+                if expect_redacted_value {
+                    assert_eq!(resp.result.unwrap()["value"], RPC_REDACTION_SENTINEL);
+                }
+            }
+            other => panic!("expected config.set response, got {other:?}"),
+        }
     }
 
     let cfg_get_id = client
@@ -1670,6 +1711,1020 @@ async fn session_export_escapes_html_and_reports_exact_post_redaction_byte_len()
             assert!(content.contains("&#39;q&#39;"));
         }
     }
+
+    let _ = client.close_input().await;
+    server_task.await.unwrap().unwrap();
+}
+
+// ============================================================================
+// Wire redaction for config.set responses across types and custom hosts
+// ============================================================================
+
+struct EchoConfigHost;
+
+#[async_trait]
+impl RpcRuntimeHost for EchoConfigHost {
+    async fn config_set(
+        &self,
+        params: ConfigSetParams,
+        _ctx: RpcContext,
+    ) -> Result<ConfigSetResult, RpcError> {
+        Ok(ConfigSetResult {
+            key: params.key,
+            value: params.value,
+        })
+    }
+}
+
+#[tokio::test]
+async fn config_set_responses_redact_sensitive_values_across_types_and_custom_hosts() {
+    let (mut client, server_task) =
+        RpcTestClient::spawn_server(Arc::new(EchoConfigHost), RpcServerConfig::default());
+
+    let sensitive_cases = [
+        ("db.password", json!("hunter2"), "hunter2"),
+        ("db.password", json!(12_345_678), "12345678"),
+        ("db.password", json!(true), "\"value\":true"),
+        ("db.password", json!(false), "false"),
+        (
+            "oauth.token",
+            json!(["array-raw-secret"]),
+            "array-raw-secret",
+        ),
+        (
+            "service.api_key",
+            json!({ "value": "nested-raw-secret" }),
+            "nested-raw-secret",
+        ),
+        (
+            "oauth.accessToken",
+            json!("camel-access-raw"),
+            "camel-access-raw",
+        ),
+        (
+            "dbPassword",
+            json!("compound-camel-raw"),
+            "compound-camel-raw",
+        ),
+    ];
+
+    for (key, value, forbidden) in sensitive_cases {
+        let req_id = client
+            .send_request(
+                "config.set",
+                &ConfigSetParams {
+                    key: key.to_owned(),
+                    value,
+                },
+            )
+            .await;
+        let raw_line = client.read_raw_line().await.unwrap();
+        assert!(
+            !raw_line.contains(forbidden),
+            "sensitive value `{forbidden}` leaked in config.set wire response for `{key}`: {raw_line}"
+        );
+        match serde_json::from_str::<RpcFrame>(raw_line.trim()).unwrap() {
+            RpcFrame::Response(resp) => {
+                assert_eq!(resp.id.as_ref(), Some(&req_id));
+                assert!(resp.ok);
+                assert_eq!(resp.result.unwrap()["value"], RPC_REDACTION_SENTINEL);
+            }
+            other => panic!("expected config.set response, got {other:?}"),
+        }
+    }
+
+    // Explicit null on a sensitive key remains null, and non-sensitive values remain intact
+    // while still scrubbing nested sensitive fields inside non-sensitive objects.
+    let (null_resp, _) = client
+        .call(
+            "config.set",
+            &ConfigSetParams {
+                key: "db.password".to_owned(),
+                value: serde_json::Value::Null,
+            },
+        )
+        .await;
+    assert!(null_resp.ok);
+    assert_eq!(null_resp.result.unwrap()["value"], serde_json::Value::Null);
+
+    let (safe_resp, _) = client
+        .call(
+            "config.set",
+            &ConfigSetParams {
+                key: "ui.settings".to_owned(),
+                value: json!({
+                    "theme": "dark",
+                    "refreshToken": "nested-refresh-raw",
+                    "estimatedTokens": 128
+                }),
+            },
+        )
+        .await;
+    assert!(safe_resp.ok);
+    let safe_val = &safe_resp.result.unwrap()["value"];
+    assert_eq!(safe_val["theme"], "dark");
+    assert_eq!(safe_val["refreshToken"], RPC_REDACTION_SENTINEL);
+    assert_eq!(safe_val["estimatedTokens"], 128);
+
+    let _ = client.close_input().await;
+    server_task.await.unwrap().unwrap();
+}
+
+// ============================================================================
+// Delta stream cleanup on failed or panicking turns and split-secret safety
+// ============================================================================
+
+struct FailingDeltaTurnHost {
+    next_turn: AtomicUsize,
+}
+
+#[async_trait]
+impl RpcRuntimeHost for FailingDeltaTurnHost {
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        ctx: RpcContext,
+    ) -> Result<PromptResult, RpcError> {
+        let turn_num = u64::try_from(self.next_turn.fetch_add(1, Ordering::SeqCst) + 1).unwrap();
+        let turn_id = TurnId::new(turn_num);
+        let run_id = RunId::new(turn_num);
+        let event_session = if params.text == "emit-without-session" {
+            None
+        } else {
+            Some(params.session_id.unwrap_or_else(SessionId::initial))
+        };
+
+        ctx.emit_event(
+            event_session,
+            RpcEventPayload::ThinkingDelta(ThinkingDeltaEvent {
+                run_id,
+                turn_id,
+                delta: format!("plan-{turn_num}"),
+            }),
+        )
+        .await?;
+        ctx.emit_event(
+            event_session,
+            RpcEventPayload::TextDelta(TextDeltaEvent {
+                turn_id,
+                delta: format!("part-{turn_num}"),
+            }),
+        )
+        .await?;
+
+        match params.text.as_str() {
+            "fail-timeout" | "emit-without-session" => Err(RpcError::timeout("turn timed out")),
+            "fail-callback" => Err(RpcError::host_callback_failed("callback failed")),
+            "fail-cancelled" => Err(RpcError::cancelled("turn cancelled")),
+            "fail-panic" => panic!("simulated turn panic after partial delta"),
+            _ => {
+                ctx.emit_event(
+                    event_session,
+                    RpcEventPayload::TurnEnd(TurnEndEvent {
+                        run_id,
+                        turn_id,
+                        finish_reason: ProviderFinishReason::Stop,
+                    }),
+                )
+                .await?;
+                Ok(PromptResult {
+                    session_id: params.session_id.unwrap_or_else(SessionId::initial),
+                    run_id,
+                    turn_id,
+                    finish_reason: Some(ProviderFinishReason::Stop),
+                    queued: false,
+                })
+            }
+        }
+    }
+
+    async fn retry(&self, params: RetryParams, ctx: RpcContext) -> Result<RetryResult, RpcError> {
+        let turn_num = u64::try_from(self.next_turn.fetch_add(1, Ordering::SeqCst) + 1).unwrap();
+        let turn_id = TurnId::new(turn_num);
+        let run_id = RunId::new(turn_num);
+        let sid = params.session_id.unwrap_or_else(SessionId::initial);
+
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::ThinkingDelta(ThinkingDeltaEvent {
+                run_id,
+                turn_id,
+                delta: format!("retry-plan-{turn_num}"),
+            }),
+        )
+        .await?;
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::TextDelta(TextDeltaEvent {
+                turn_id,
+                delta: format!("retry-part-{turn_num}"),
+            }),
+        )
+        .await?;
+
+        assert!(
+            params.reason.as_deref() != Some("panic"),
+            "simulated retry panic after partial delta"
+        );
+        Err(RpcError::cancelled("retry aborted before turn.end"))
+    }
+}
+
+#[tokio::test]
+async fn failed_and_panicking_turns_flush_and_evict_delta_streams_without_exhausting_capacity() {
+    let redactor = RpcSecretRedactor::empty();
+    // Long registered literal keeps short delta chunks held back until explicit flush.
+    redactor
+        .protect_literal("stream-secret", "super-secret-streaming-literal-99999")
+        .unwrap();
+    let config = RpcServerConfig::default().with_redactor(redactor);
+    let host = Arc::new(FailingDeltaTurnHost {
+        next_turn: AtomicUsize::new(0),
+    });
+    let (mut client, server_task) = RpcTestClient::spawn_server(host, config);
+
+    let failure_modes = [
+        ("fail-timeout", RpcErrorCode::Timeout),
+        ("fail-callback", RpcErrorCode::HostCallbackFailed),
+        ("fail-cancelled", RpcErrorCode::Cancelled),
+        ("fail-panic", RpcErrorCode::InternalError),
+        ("emit-without-session", RpcErrorCode::Timeout),
+    ];
+
+    // Exceed MAX_ACTIVE_DELTA_STREAMS (emitting both thinking.delta and text.delta per turn
+    // would allocate >520 delta streams if entries leaked on abnormal turn termination).
+    let total_failed_turns = MAX_ACTIVE_DELTA_STREAMS + 12;
+    for iteration in 0..total_failed_turns {
+        if iteration % 7 == 0 {
+            let panic_retry = iteration % 14 == 0;
+            let (resp, events) = client
+                .call(
+                    "retry",
+                    &RetryParams {
+                        session_id: Some(SessionId::initial()),
+                        reason: panic_retry.then(|| "panic".to_owned()),
+                    },
+                )
+                .await;
+            assert!(!resp.ok);
+            let expected_code = if panic_retry {
+                RpcErrorCode::InternalError
+            } else {
+                RpcErrorCode::Cancelled
+            };
+            assert_eq!(resp.error.unwrap().code, expected_code);
+            // Trailing non-secret deltas must flush BEFORE the terminal error response.
+            assert!(
+                events
+                    .iter()
+                    .any(|evt| evt.event_name() == "thinking.delta"),
+                "expected flushed thinking.delta before retry error response on iteration {iteration}"
+            );
+            assert!(
+                events.iter().any(|evt| evt.event_name() == "text.delta"),
+                "expected flushed text.delta before retry error response on iteration {iteration}"
+            );
+        } else {
+            let (mode, expected_code) = failure_modes[iteration % failure_modes.len()];
+            let (resp, events) = client
+                .call(
+                    "prompt",
+                    &PromptParams {
+                        session_id: Some(SessionId::initial()),
+                        text: mode.to_owned(),
+                        attachments: Vec::new(),
+                        streaming_behavior: None,
+                    },
+                )
+                .await;
+            assert!(!resp.ok);
+            assert_eq!(resp.error.unwrap().code, expected_code);
+            assert!(
+                events
+                    .iter()
+                    .any(|evt| evt.event_name() == "thinking.delta"),
+                "expected flushed thinking.delta before prompt error response for `{mode}`"
+            );
+            assert!(
+                events.iter().any(|evt| evt.event_name() == "text.delta"),
+                "expected flushed text.delta before prompt error response for `{mode}`"
+            );
+        }
+    }
+
+    // A healthy turn after >MAX_ACTIVE_DELTA_STREAMS failed turns must NOT hit LimitExceeded.
+    let (ok_resp, ok_events) = client
+        .call(
+            "prompt",
+            &PromptParams {
+                session_id: Some(SessionId::initial()),
+                text: "succeed-after-failures".to_owned(),
+                attachments: Vec::new(),
+                streaming_behavior: None,
+            },
+        )
+        .await;
+    assert!(ok_resp.ok, "subsequent turn failed: {ok_resp:?}");
+    assert!(ok_events.iter().any(|evt| evt.event_name() == "text.delta"));
+    assert!(ok_events.iter().any(|evt| evt.event_name() == "turn.end"));
+
+    // Clean EOF must NOT emit any stale late delta events from earlier failed turns.
+    let trailing = client.close_input().await;
+    assert!(
+        trailing.is_empty(),
+        "unexpected late frames emitted at EOF: {trailing:?}"
+    );
+    server_task.await.unwrap().unwrap();
+}
+
+struct SplitSecretStreamingHost {
+    first_chunk_sent: Arc<Notify>,
+    release_second_chunk: Arc<Notify>,
+}
+
+#[async_trait]
+impl RpcRuntimeHost for SplitSecretStreamingHost {
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        ctx: RpcContext,
+    ) -> Result<PromptResult, RpcError> {
+        let sid = params.session_id.unwrap_or_else(SessionId::initial);
+        if params.streaming_behavior.is_some() {
+            return Ok(PromptResult {
+                session_id: sid,
+                run_id: RunId::initial(),
+                turn_id: TurnId::initial(),
+                finish_reason: None,
+                queued: true,
+            });
+        }
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::TurnStart(TurnStartEvent {
+                run_id: RunId::initial(),
+                turn_id: TurnId::initial(),
+            }),
+        )
+        .await?;
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::TextDelta(TextDeltaEvent {
+                turn_id: TurnId::initial(),
+                delta: "token=split-secret-".to_owned(),
+            }),
+        )
+        .await?;
+        self.first_chunk_sent.notify_one();
+        self.release_second_chunk.notified().await;
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::TextDelta(TextDeltaEvent {
+                turn_id: TurnId::initial(),
+                delta: "across-followup-99!".to_owned(),
+            }),
+        )
+        .await?;
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::TurnEnd(TurnEndEvent {
+                run_id: RunId::initial(),
+                turn_id: TurnId::initial(),
+                finish_reason: ProviderFinishReason::Stop,
+            }),
+        )
+        .await?;
+        Ok(PromptResult {
+            session_id: sid,
+            run_id: RunId::initial(),
+            turn_id: TurnId::initial(),
+            finish_reason: Some(ProviderFinishReason::Stop),
+            queued: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn concurrent_streaming_prompt_does_not_flush_active_turn_split_secret_holdback() {
+    let redactor = RpcSecretRedactor::empty();
+    redactor
+        .protect_literal("split-literal", "split-secret-across-followup-99")
+        .unwrap();
+    let first_chunk_sent = Arc::new(Notify::new());
+    let release_second_chunk = Arc::new(Notify::new());
+    let host = Arc::new(SplitSecretStreamingHost {
+        first_chunk_sent: Arc::clone(&first_chunk_sent),
+        release_second_chunk: Arc::clone(&release_second_chunk),
+    });
+    let (mut client, server_task) =
+        RpcTestClient::spawn_server(host, RpcServerConfig::default().with_redactor(redactor));
+
+    let active_id = client
+        .send_request(
+            "prompt",
+            &PromptParams {
+                session_id: Some(SessionId::initial()),
+                text: "stream split secret".to_owned(),
+                attachments: Vec::new(),
+                streaming_behavior: None,
+            },
+        )
+        .await;
+    first_chunk_sent.notified().await;
+
+    // Submit a FollowUp prompt while the active turn is holding back the first half of the secret.
+    let follow_up_id = client
+        .send_request(
+            "prompt",
+            &PromptParams {
+                session_id: Some(SessionId::initial()),
+                text: "queued follow-up".to_owned(),
+                attachments: Vec::new(),
+                streaming_behavior: Some(StreamingBehavior::FollowUp),
+            },
+        )
+        .await;
+    let mut wire_lines = Vec::new();
+    loop {
+        let raw = client.read_raw_line().await.unwrap();
+        let frame: RpcFrame = serde_json::from_str(raw.trim()).unwrap();
+        wire_lines.push(raw);
+        if matches!(frame, RpcFrame::Response(ref resp) if resp.id.as_ref() == Some(&follow_up_id))
+        {
+            break;
+        }
+    }
+
+    // Release chunk 2 and drain through active turn completion.
+    release_second_chunk.notify_one();
+    loop {
+        let raw = client.read_raw_line().await.unwrap();
+        let frame: RpcFrame = serde_json::from_str(raw.trim()).unwrap();
+        wire_lines.push(raw);
+        if matches!(frame, RpcFrame::Response(ref resp) if resp.id.as_ref() == Some(&active_id)) {
+            break;
+        }
+    }
+
+    let combined_wire = wire_lines.join("");
+    assert!(
+        !combined_wire.contains("split-secret-across-followup-99"),
+        "split secret leaked across concurrent follow_up prompt:\n{combined_wire}"
+    );
+    assert!(
+        !combined_wire.contains("split-secret-"),
+        "held-back secret prefix was prematurely flushed during follow_up:\n{combined_wire}"
+    );
+    assert!(combined_wire.contains(RPC_REDACTION_SENTINEL));
+
+    let _ = client.close_input().await;
+    server_task.await.unwrap().unwrap();
+}
+
+// ============================================================================
+// Oversized permission.request / dialog.request fail-closed without stalling
+// ============================================================================
+
+struct OversizedPromptHost {
+    permission_denied_fast: AtomicBool,
+    dialog_failed_fast: AtomicBool,
+}
+
+#[async_trait]
+impl RpcRuntimeHost for OversizedPromptHost {
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        ctx: RpcContext,
+    ) -> Result<PromptResult, RpcError> {
+        let mut req = build_approval_request(
+            "appr-too-large",
+            ApprovalSeverity::Low,
+            vec![CapabilitySpec::FsRead {
+                root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+                subpath: None,
+                constraints: FsConstraints::default(),
+            }],
+            SpeculationClass::None,
+        );
+        req.summary = "s".repeat(MIN_ALLOWED_RPC_LINE_BYTES * 2);
+
+        let decision = tokio::time::timeout(Duration::from_secs(2), ctx.request_permission(req))
+            .await
+            .expect("oversized permission.request stalled waiting for timeout")
+            .unwrap();
+        assert!(matches!(
+            decision,
+            ApprovalDecision::Denied {
+                hard_denial: false,
+                ..
+            }
+        ));
+        assert_eq!(ctx.permission_gate().pending_count(), 0);
+        self.permission_denied_fast.store(true, Ordering::SeqCst);
+
+        let dialog_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            ctx.request_dialog(DialogPrompt {
+                session_id: params.session_id,
+                kind: RpcDialogKind::Input,
+                title: "t".repeat(MIN_ALLOWED_RPC_LINE_BYTES * 2),
+                message: Some("oversized dialog".to_owned()),
+                options: Vec::new(),
+                placeholder: None,
+                timeout: None,
+            }),
+        )
+        .await
+        .expect("oversized dialog.request stalled waiting for timeout")
+        .unwrap_err();
+        assert_eq!(dialog_err.code(), RpcErrorCode::FrameTooLarge);
+        self.dialog_failed_fast.store(true, Ordering::SeqCst);
+
+        Ok(PromptResult {
+            session_id: params.session_id.unwrap_or_else(SessionId::initial),
+            run_id: RunId::initial(),
+            turn_id: TurnId::initial(),
+            finish_reason: Some(ProviderFinishReason::Stop),
+            queued: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn oversized_permission_and_dialog_requests_fail_closed_immediately_without_timeout_stall() {
+    let host = Arc::new(OversizedPromptHost {
+        permission_denied_fast: AtomicBool::new(false),
+        dialog_failed_fast: AtomicBool::new(false),
+    });
+    // Retain full 30s approval timeout and 60s dialog timeout to prove neither gate stalls.
+    let config = RpcServerConfig::default()
+        .with_max_line_bytes(MIN_ALLOWED_RPC_LINE_BYTES)
+        .unwrap();
+    let (mut client, server_task) = RpcTestClient::spawn_server(Arc::clone(&host), config);
+
+    let (resp, events) = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.call(
+            "prompt",
+            &PromptParams {
+                session_id: Some(SessionId::initial()),
+                text: "trigger oversized prompts".to_owned(),
+                attachments: Vec::new(),
+                streaming_behavior: None,
+            },
+        ),
+    )
+    .await
+    .expect("prompt stalled on oversized permission.request or dialog.request");
+    assert!(resp.ok);
+    assert!(host.permission_denied_fast.load(Ordering::SeqCst));
+    assert!(host.dialog_failed_fast.load(Ordering::SeqCst));
+
+    let frame_too_large_events = events
+        .iter()
+        .filter(|evt| {
+            matches!(
+                evt.payload,
+                RpcEventPayload::Error(ref err) if err.code == RpcErrorCode::FrameTooLarge
+            )
+        })
+        .count();
+    assert_eq!(frame_too_large_events, 2);
+    assert!(
+        !events
+            .iter()
+            .any(|evt| matches!(evt.event_name(), "permission.request" | "dialog.request"))
+    );
+
+    let (pong, _) = client.call("rpc.ping", &json!({})).await;
+    assert!(pong.ok);
+
+    let _ = client.close_input().await;
+    server_task.await.unwrap().unwrap();
+}
+
+// ============================================================================
+// TurnSlot busy serialization across streaming_behavior handoff race
+// ============================================================================
+
+struct StreamingRaceHost {
+    first_release: Arc<Notify>,
+    second_entered: Arc<Notify>,
+    second_release: Arc<Notify>,
+    unexpected_concurrent_calls: AtomicUsize,
+    second_active: AtomicBool,
+}
+
+#[async_trait]
+impl RpcRuntimeHost for StreamingRaceHost {
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        ctx: RpcContext,
+    ) -> Result<PromptResult, RpcError> {
+        let sid = params.session_id.unwrap_or_else(SessionId::initial);
+        match params.text.as_str() {
+            "first-turn" => {
+                ctx.emit_event(
+                    Some(sid),
+                    RpcEventPayload::TurnStart(TurnStartEvent {
+                        run_id: RunId::new(1),
+                        turn_id: TurnId::new(1),
+                    }),
+                )
+                .await?;
+                self.first_release.notified().await;
+                ctx.emit_event(
+                    Some(sid),
+                    RpcEventPayload::TurnEnd(TurnEndEvent {
+                        run_id: RunId::new(1),
+                        turn_id: TurnId::new(1),
+                        finish_reason: ProviderFinishReason::Stop,
+                    }),
+                )
+                .await?;
+                Ok(PromptResult {
+                    session_id: sid,
+                    run_id: RunId::new(1),
+                    turn_id: TurnId::new(1),
+                    finish_reason: Some(ProviderFinishReason::Stop),
+                    queued: false,
+                })
+            }
+            "second-streaming-turn" => {
+                self.second_active.store(true, Ordering::SeqCst);
+                self.second_entered.notify_one();
+                self.second_release.notified().await;
+                self.second_active.store(false, Ordering::SeqCst);
+                Ok(PromptResult {
+                    session_id: sid,
+                    run_id: RunId::new(2),
+                    turn_id: TurnId::new(2),
+                    finish_reason: Some(ProviderFinishReason::Stop),
+                    queued: false,
+                })
+            }
+            _ => {
+                if self.second_active.load(Ordering::SeqCst) {
+                    self.unexpected_concurrent_calls
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(PromptResult {
+                    session_id: sid,
+                    run_id: RunId::new(3),
+                    turn_id: TurnId::new(3),
+                    finish_reason: Some(ProviderFinishReason::Stop),
+                    queued: false,
+                })
+            }
+        }
+    }
+
+    async fn retry(&self, params: RetryParams, _ctx: RpcContext) -> Result<RetryResult, RpcError> {
+        if self.second_active.load(Ordering::SeqCst) {
+            self.unexpected_concurrent_calls
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(RetryResult {
+            session_id: params.session_id.unwrap_or_else(SessionId::initial),
+            run_id: RunId::new(4),
+            turn_id: TurnId::new(4),
+            attempt: 1,
+        })
+    }
+}
+
+#[tokio::test]
+async fn streaming_behavior_prompt_preserves_session_busy_when_active_turn_finishes_first() {
+    for behavior in [StreamingBehavior::FollowUp, StreamingBehavior::Steer] {
+        let first_release = Arc::new(Notify::new());
+        let second_entered = Arc::new(Notify::new());
+        let second_release = Arc::new(Notify::new());
+        let host = Arc::new(StreamingRaceHost {
+            first_release: Arc::clone(&first_release),
+            second_entered: Arc::clone(&second_entered),
+            second_release: Arc::clone(&second_release),
+            unexpected_concurrent_calls: AtomicUsize::new(0),
+            second_active: AtomicBool::new(false),
+        });
+        let (mut client, server_task) =
+            RpcTestClient::spawn_server(Arc::clone(&host), RpcServerConfig::default());
+
+        // Start first turn and confirm it is active.
+        let first_id = client
+            .send_request(
+                "prompt",
+                &PromptParams {
+                    session_id: Some(SessionId::initial()),
+                    text: "first-turn".to_owned(),
+                    attachments: Vec::new(),
+                    streaming_behavior: None,
+                },
+            )
+            .await;
+        match client.read_frame().await.unwrap() {
+            RpcFrame::Event(evt) => assert_eq!(evt.event_name(), "turn.start"),
+            other => panic!("expected turn.start, got {other:?}"),
+        }
+
+        // Send a FollowUp/Steer prompt while the first turn is still active.
+        let second_id = client
+            .send_request(
+                "prompt",
+                &PromptParams {
+                    session_id: Some(SessionId::initial()),
+                    text: "second-streaming-turn".to_owned(),
+                    attachments: Vec::new(),
+                    streaming_behavior: Some(behavior),
+                },
+            )
+            .await;
+        second_entered.notified().await;
+
+        // Finish the first turn and await its response so its TurnSlotGuard has already dropped.
+        first_release.notify_one();
+        let (first_done, _) = client.wait_for_response(&first_id).await;
+        assert!(first_done.ok);
+
+        // While the second task is still executing its full turn, an untagged prompt AND a retry
+        // must both be rejected with SessionBusy by RpcServer.
+        let (third_prompt, _) = client
+            .call(
+                "prompt",
+                &PromptParams {
+                    session_id: Some(SessionId::initial()),
+                    text: "bypass-attempt".to_owned(),
+                    attachments: Vec::new(),
+                    streaming_behavior: None,
+                },
+            )
+            .await;
+        assert!(!third_prompt.ok);
+        assert_eq!(third_prompt.error.unwrap().code, RpcErrorCode::SessionBusy);
+
+        let (busy_retry, _) = client
+            .call(
+                "retry",
+                &RetryParams {
+                    session_id: Some(SessionId::initial()),
+                    reason: None,
+                },
+            )
+            .await;
+        assert!(!busy_retry.ok);
+        assert_eq!(busy_retry.error.unwrap().code, RpcErrorCode::SessionBusy);
+        assert_eq!(host.unexpected_concurrent_calls.load(Ordering::SeqCst), 0);
+
+        // Release the second turn and verify the session becomes idle afterward.
+        second_release.notify_one();
+        let (second_done, _) = client.wait_for_response(&second_id).await;
+        assert!(second_done.ok);
+
+        let (after_idle, _) = client
+            .call(
+                "prompt",
+                &PromptParams {
+                    session_id: Some(SessionId::initial()),
+                    text: "idle-turn".to_owned(),
+                    attachments: Vec::new(),
+                    streaming_behavior: None,
+                },
+            )
+            .await;
+        assert!(after_idle.ok);
+
+        let _ = client.close_input().await;
+        server_task.await.unwrap().unwrap();
+    }
+}
+
+// ============================================================================
+// CamelCase host tool event redaction & session.branch entry validation
+// ============================================================================
+
+struct CamelCaseEventHost;
+
+#[async_trait]
+impl RpcRuntimeHost for CamelCaseEventHost {
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        ctx: RpcContext,
+    ) -> Result<PromptResult, RpcError> {
+        let sid = params.session_id.unwrap_or_else(SessionId::initial);
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::SubagentEvent(SubagentEvent {
+                subagent_id: SubagentId::new("sub-camel").unwrap(),
+                kind: SubagentEventKind::Progress,
+                summary: r#"{"accessToken":"sum-access","refreshToken":"sum-refresh"}"#.to_owned(),
+                payload: Some(json!({
+                    "accessToken": "evt-access-raw",
+                    "refreshToken": "evt-refresh-raw",
+                    "clientSecret": "evt-client-raw",
+                    "privateKey": "evt-priv-raw",
+                    "secretKey": "evt-secret-raw",
+                    "bearerToken": "evt-bearer-raw",
+                    "authToken": "evt-auth-raw",
+                    "sessionToken": "evt-session-raw",
+                    "secretHandle": "sec-openai-1",
+                    "estimatedTokens": 77
+                })),
+            }),
+        )
+        .await?;
+        Ok(PromptResult {
+            session_id: sid,
+            run_id: RunId::initial(),
+            turn_id: TurnId::initial(),
+            finish_reason: Some(ProviderFinishReason::Stop),
+            queued: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn camel_case_secret_keys_in_events_are_redacted_while_safe_metadata_persists() {
+    let (mut client, server_task) =
+        RpcTestClient::spawn_server(Arc::new(CamelCaseEventHost), RpcServerConfig::default());
+
+    let req_id = client
+        .send_request(
+            "prompt",
+            &PromptParams {
+                session_id: Some(SessionId::initial()),
+                text: "emit camelCase secrets".to_owned(),
+                attachments: Vec::new(),
+                streaming_behavior: None,
+            },
+        )
+        .await;
+
+    let mut wire_lines = Vec::new();
+    let mut subagent_payload = None;
+    loop {
+        let line = client.read_raw_line().await.unwrap();
+        let frame: RpcFrame = serde_json::from_str(line.trim()).unwrap();
+        wire_lines.push(line);
+        match frame {
+            RpcFrame::Event(event) => {
+                if let RpcEventPayload::SubagentEvent(sub) = event.payload {
+                    subagent_payload = sub.payload;
+                }
+            }
+            RpcFrame::Response(resp) if resp.id.as_ref() == Some(&req_id) => {
+                assert!(resp.ok);
+                break;
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    let wire = wire_lines.join("");
+    for forbidden in [
+        "sum-access",
+        "sum-refresh",
+        "evt-access-raw",
+        "evt-refresh-raw",
+        "evt-client-raw",
+        "evt-priv-raw",
+        "evt-secret-raw",
+        "evt-bearer-raw",
+        "evt-auth-raw",
+        "evt-session-raw",
+    ] {
+        assert!(
+            !wire.contains(forbidden),
+            "camelCase secret `{forbidden}` leaked on wire:\n{wire}"
+        );
+    }
+    let payload = subagent_payload.expect("expected subagent.event payload");
+    assert_eq!(payload["secretHandle"], "sec-openai-1");
+    assert_eq!(payload["estimatedTokens"], 77);
+
+    let _ = client.close_input().await;
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn session_branch_rejects_nonexistent_from_entry_id_without_mutating_state() {
+    let host = Arc::new(InMemoryRpcHost::new());
+    let (mut client, server_task) = RpcTestClient::spawn_server(host, RpcServerConfig::default());
+
+    // Branching with a nonexistent entry ID on an empty session must fail with NotFound
+    // and leave branch_id, lease_epoch, label, and active_entry_id intact.
+    let (info_before_empty, _) = client
+        .call("session.info", &SessionInfoParams::default())
+        .await;
+    let before_empty = info_before_empty.result.unwrap();
+
+    let (missing_empty, _) = client
+        .call(
+            "session.branch",
+            &SessionBranchParams {
+                session_id: None,
+                from_entry_id: Some(1),
+                label: Some("should-not-apply".to_owned()),
+            },
+        )
+        .await;
+    assert!(!missing_empty.ok);
+    assert_eq!(missing_empty.error.unwrap().code, RpcErrorCode::NotFound);
+
+    let (info_after_empty, _) = client
+        .call("session.info", &SessionInfoParams::default())
+        .await;
+    assert_eq!(info_after_empty.result.unwrap(), before_empty);
+
+    // Populate session entries via a prompt, then reject a nonexistent from_entry_id.
+    let (prompt_resp, _) = client
+        .call(
+            "prompt",
+            &PromptParams {
+                session_id: None,
+                text: "seed entries".to_owned(),
+                attachments: Vec::new(),
+                streaming_behavior: None,
+            },
+        )
+        .await;
+    assert!(prompt_resp.ok);
+
+    let (info_before, _) = client
+        .call("session.info", &SessionInfoParams::default())
+        .await;
+    let before = info_before.result.unwrap();
+    let (tree_before, _) = client
+        .call("session.tree", &SessionTreeParams::default())
+        .await;
+    let active_entry_before = tree_before.result.unwrap()["active_entry_id"].clone();
+
+    let (missing_populated, _) = client
+        .call(
+            "session.branch",
+            &SessionBranchParams {
+                session_id: None,
+                from_entry_id: Some(999),
+                label: Some("bad-branch".to_owned()),
+            },
+        )
+        .await;
+    assert!(!missing_populated.ok);
+    assert_eq!(
+        missing_populated.error.unwrap().code,
+        RpcErrorCode::NotFound
+    );
+
+    let (info_after, _) = client
+        .call("session.info", &SessionInfoParams::default())
+        .await;
+    assert_eq!(info_after.result.unwrap(), before);
+    let (tree_after, _) = client
+        .call("session.tree", &SessionTreeParams::default())
+        .await;
+    assert_eq!(
+        tree_after.result.unwrap()["active_entry_id"],
+        active_entry_before
+    );
+
+    // Valid `from_entry_id` succeeds and receives the expected next BranchId (2, not skipped).
+    let (valid_branch, _) = client
+        .call(
+            "session.branch",
+            &SessionBranchParams {
+                session_id: None,
+                from_entry_id: Some(1),
+                label: Some("valid-branch".to_owned()),
+            },
+        )
+        .await;
+    assert!(valid_branch.ok);
+    let branch_res = valid_branch.result.unwrap();
+    assert_eq!(branch_res["branch_id"], json!(BranchId::new(2)));
+    assert_eq!(branch_res["parent_branch_id"], json!(BranchId::initial()));
+
+    let (tree_branched, _) = client
+        .call("session.tree", &SessionTreeParams::default())
+        .await;
+    assert_eq!(tree_branched.result.unwrap()["active_entry_id"], json!(1));
+
+    // Omitting `from_entry_id` continues branching from the active leaf cleanly.
+    let (leaf_branch, _) = client
+        .call(
+            "session.branch",
+            &SessionBranchParams {
+                session_id: None,
+                from_entry_id: None,
+                label: Some("leaf-branch".to_owned()),
+            },
+        )
+        .await;
+    assert!(leaf_branch.ok);
+    assert_eq!(
+        leaf_branch.result.unwrap()["branch_id"],
+        json!(BranchId::new(3))
+    );
 
     let _ = client.close_input().await;
     server_task.await.unwrap().unwrap();

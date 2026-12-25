@@ -41,12 +41,17 @@ const KNOWN_SECRET_PREFIXES: &[&str] = &[
 
 const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "aws_secret_access_key",
-    "awssecretaccesskey",
     "proxy-authorization",
+    "awssecretaccesskey",
+    "proxyauthorization",
     "aws_access_key_id",
     "aws_session_token",
     "secret_access_key",
     "dpop_private_key",
+    "awsaccesskeyid",
+    "awssessiontoken",
+    "secretaccesskey",
+    "dpopprivatekey",
     "x-access-token",
     "x-secret-key",
     "x-auth-token",
@@ -61,6 +66,9 @@ const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "access-token",
     "bearer_token",
     "bearer-token",
+    "refreshtoken",
+    "clientsecret",
+    "sessiontoken",
     "private_key",
     "private-key",
     "secret_key",
@@ -71,10 +79,20 @@ const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "api-secret",
     "signing_key",
     "signing-key",
+    "accesstoken",
+    "bearertoken",
+    "privatekey",
+    "signingkey",
+    "secretkey",
+    "authtoken",
+    "apisecret",
     "x-api-key",
     "password",
+    "id_token",
+    "id-token",
     "api_key",
     "api-key",
+    "idtoken",
     "apikey",
     "passwd",
     "secret",
@@ -205,6 +223,22 @@ impl RpcSecretRedactor {
         self.redact_json_depth(value, 0);
     }
 
+    /// Scrub `value` according to its logical key name `key` (and its redacted form), applying
+    /// the same sensitivity classification used for object entries in [`Self::redact_json`]
+    /// (`CS-55`, `R19`).
+    ///
+    /// Use this for key-value DTOs serialized as sibling fields (such as `config.set` results
+    /// carrying `{"key": ..., "value": ...}`) where the logical key name is not a JSON object key.
+    pub fn redact_keyed_value(&self, key: &str, value: &mut Value) {
+        let sensitive_raw = is_sensitive_json_key(key);
+        let redacted_key = self.redact_str(key);
+        if sensitive_raw || is_sensitive_json_key(&redacted_key) {
+            scrub_sensitive_json_value(value);
+        } else {
+            self.redact_json(value);
+        }
+    }
+
     fn redact_json_depth(&self, value: &mut Value, depth: usize) {
         if depth >= MAX_JSON_REDACTION_DEPTH {
             // Fail closed on pathological nesting so sensitive payloads hidden deep cannot bypass.
@@ -260,18 +294,32 @@ fn is_sensitive_json_key(raw_key: &str) -> bool {
     if SAFE_METADATA_FIELD_NAMES.contains(&lower.as_str()) {
         return false;
     }
+    let raw_bytes = raw_key.as_bytes();
     SENSITIVE_FIELD_NAMES.iter().any(|&sensitive| {
-        lower == sensitive
-            || (lower.ends_with(sensitive)
-                && lower
-                    .as_bytes()
-                    .get(
-                        lower
-                            .len()
-                            .saturating_sub(sensitive.len())
-                            .saturating_sub(1),
-                    )
-                    .is_some_and(|prev| matches!(prev, b'_' | b'-' | b'.')))
+        if lower == sensitive {
+            return true;
+        }
+        if !lower.ends_with(sensitive) {
+            return false;
+        }
+        let Some(suffix_start) = lower.len().checked_sub(sensitive.len()) else {
+            return false;
+        };
+        let Some(prev_idx) = suffix_start.checked_sub(1) else {
+            return false;
+        };
+        let Some(&prev_byte) = raw_bytes.get(prev_idx) else {
+            return false;
+        };
+        if matches!(prev_byte, b'_' | b'-' | b'.') {
+            return true;
+        }
+        // Recognize camelCase compound boundaries (e.g. `dbPassword`, `oauthAccessToken`)
+        // when the sensitive suffix begins with an uppercase ASCII letter after a lowercase/digit.
+        raw_bytes
+            .get(suffix_start)
+            .is_some_and(u8::is_ascii_uppercase)
+            && (prev_byte.is_ascii_lowercase() || prev_byte.is_ascii_digit())
     })
 }
 
@@ -512,7 +560,10 @@ fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usiz
             if let Some(container_len) = balanced_json_container_len(val_start) {
                 return Some((consumed, container_len));
             }
-            let val_len = if matches!(key, "authorization" | "proxy-authorization") {
+            let val_len = if matches!(
+                key,
+                "authorization" | "proxy-authorization" | "proxyauthorization"
+            ) {
                 val_start
                     .bytes()
                     .take_while(|&byte| !matches!(byte, b'\r' | b'\n' | b',' | b';' | b'}' | b']'))
@@ -772,5 +823,97 @@ mod tests {
         assert_eq!(payload["access_token"], Value::Null);
         assert_eq!(payload["secret_handle"], "sec-openai-1");
         assert_eq!(payload["estimated_tokens"], 42);
+    }
+
+    #[test]
+    fn camel_case_secret_keys_and_keyed_values_are_scrubbed_consistently() {
+        let redactor = RpcSecretRedactor::empty();
+
+        let mut camel_payload = json!({
+            "accessToken": "raw-access-1",
+            "refreshToken": "raw-refresh-2",
+            "clientSecret": "raw-client-3",
+            "privateKey": "raw-priv-4",
+            "secretKey": "raw-secret-5",
+            "bearerToken": "raw-bearer-6",
+            "authToken": "raw-auth-7",
+            "sessionToken": "raw-session-8",
+            "oauthAccessToken": "raw-oauth-9",
+            "dbPassword": 98_765_432,
+            "serviceApiKey": ["raw-arr-10"],
+            "secretHandle": "sec-openai-1",
+            "estimatedTokens": 64,
+            "notsecret": "keep-me"
+        });
+        redactor.redact_json(&mut camel_payload);
+        let serialized = serde_json::to_string(&camel_payload).unwrap();
+        for forbidden in [
+            "raw-access-1",
+            "raw-refresh-2",
+            "raw-client-3",
+            "raw-priv-4",
+            "raw-secret-5",
+            "raw-bearer-6",
+            "raw-auth-7",
+            "raw-session-8",
+            "raw-oauth-9",
+            "98765432",
+            "raw-arr-10",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "camelCase secret `{forbidden}` leaked in `{serialized}`"
+            );
+        }
+        assert_eq!(camel_payload["secretHandle"], "sec-openai-1");
+        assert_eq!(camel_payload["estimatedTokens"], 64);
+        assert_eq!(camel_payload["notsecret"], "keep-me");
+
+        // Serialized JSON strings with camelCase secret assignments are also scrubbed.
+        for (key, secret) in [
+            ("accessToken", "inline-access-val"),
+            ("refreshToken", "inline-refresh-val"),
+            ("clientSecret", "inline-client-val"),
+            ("privateKey", "inline-priv-val"),
+            ("secretKey", "inline-secret-val"),
+            ("bearerToken", "inline-bearer-val"),
+            ("authToken", "inline-auth-val"),
+            ("sessionToken", "inline-session-val"),
+        ] {
+            let text = format!(r#"{{"{key}":"{secret}"}}"#);
+            let scrubbed = redactor.redact_str(&text);
+            assert!(
+                !scrubbed.contains(secret),
+                "inline camelCase key `{key}` leaked `{secret}` in `{scrubbed}`"
+            );
+            assert!(scrubbed.contains(RPC_REDACTION_SENTINEL));
+            assert_eq!(redactor.redact_str(&scrubbed), scrubbed);
+        }
+
+        // Keyed-value redaction scrubs sensitive sibling key/value pairs across all JSON types.
+        for (key, mut value) in [
+            ("db.password", json!("hunter2")),
+            ("db.password", json!(12_345_678)),
+            ("db.password", json!(true)),
+            ("oauth.token", json!(["array-raw-secret"])),
+            ("service.api_key", json!({ "value": "nested-raw-secret" })),
+            ("oauth.accessToken", json!("camel-keyed-secret")),
+            ("dbPassword", json!("compound-keyed-secret")),
+        ] {
+            redactor.redact_keyed_value(key, &mut value);
+            assert_eq!(
+                value, RPC_REDACTION_SENTINEL,
+                "expected key `{key}` value to be redacted"
+            );
+        }
+
+        let mut null_secret = Value::Null;
+        redactor.redact_keyed_value("db.password", &mut null_secret);
+        assert_eq!(null_secret, Value::Null);
+
+        let mut non_sensitive = json!({ "theme": "dark", "accessToken": "nested-secret" });
+        redactor.redact_keyed_value("ui.preferences", &mut non_sensitive);
+        assert_eq!(non_sensitive["theme"], "dark");
+        assert_eq!(non_sensitive["accessToken"], RPC_REDACTION_SENTINEL);
     }
 }

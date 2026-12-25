@@ -207,11 +207,27 @@ impl InMemoryRpcHost {
         let mut state = self.lock();
         let sid = resolve_session_id(&state, params.session_id);
         let session = get_session_mut(&mut state, sid)?;
+        if let Some(entry_id) = params.from_entry_id {
+            if !session
+                .entries
+                .iter()
+                .any(|entry| entry.entry_id == entry_id)
+            {
+                return Err(RpcError::not_found(format!(
+                    "entry `{entry_id}` not found in session `{sid}`"
+                )));
+            }
+        }
         let parent_branch_id = session.branch_id;
         let new_branch_id = session.next_branch_id;
-        session.next_branch_id = new_branch_id
+        let next_branch_id = new_branch_id
             .checked_next()
             .map_err(|_| RpcError::limit_exceeded("branch ID counter overflowed"))?;
+        let next_lease_epoch = session
+            .lease_epoch
+            .checked_next()
+            .map_err(|_| RpcError::limit_exceeded("lease epoch overflowed"))?;
+        session.next_branch_id = next_branch_id;
         session.branch_id = new_branch_id;
         if let Some(entry_id) = params.from_entry_id {
             session.active_entry_id = Some(entry_id);
@@ -219,10 +235,7 @@ impl InMemoryRpcHost {
         if let Some(label) = params.label {
             session.label = Some(label);
         }
-        session.lease_epoch = session
-            .lease_epoch
-            .checked_next()
-            .map_err(|_| RpcError::limit_exceeded("lease epoch overflowed"))?;
+        session.lease_epoch = next_lease_epoch;
         Ok(SessionBranchResult {
             session_id: sid,
             branch_id: new_branch_id,

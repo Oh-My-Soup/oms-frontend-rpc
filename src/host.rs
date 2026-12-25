@@ -77,6 +77,19 @@ impl RpcContext {
         }
     }
 
+    /// Clone this context while substituting a task-scoped [`RpcEventEmitter`].
+    pub(crate) fn with_emitter(&self, emitter: Arc<dyn RpcEventEmitter>) -> Self {
+        Self {
+            emitter,
+            reverse_bridge: Arc::clone(&self.reverse_bridge),
+            tool_registry: Arc::clone(&self.tool_registry),
+            uri_registry: Arc::clone(&self.uri_registry),
+            dialog_broker: Arc::clone(&self.dialog_broker),
+            permission_gate: Arc::clone(&self.permission_gate),
+            redactor: self.redactor.clone(),
+        }
+    }
+
     /// Scrub registered literals and secret patterns using the server's active [`RpcSecretRedactor`].
     pub fn redact_str(&self, input: &str) -> String {
         self.redactor.redact_str(input)
@@ -85,6 +98,12 @@ impl RpcContext {
     /// Recursively scrub secret literals, patterns, keys, and sensitive fields from a JSON value.
     pub fn redact_json(&self, value: &mut Value) {
         self.redactor.redact_json(value);
+    }
+
+    /// Scrub a JSON value according to its logical key name using the server's active
+    /// [`RpcSecretRedactor`].
+    pub fn redact_keyed_value(&self, key: &str, value: &mut Value) {
+        self.redactor.redact_keyed_value(key, value);
     }
 
     /// Emit a structured [`RpcEventPayload`] onto the outbound JSON-line stream.

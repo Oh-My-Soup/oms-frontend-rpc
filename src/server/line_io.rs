@@ -169,8 +169,8 @@ pub(super) async fn write_lines_loop<W: AsyncWrite + Unpin>(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum DeltaStreamKind {
-    Text,
     Thinking,
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -272,7 +272,16 @@ impl OutboundWire {
     }
 
     /// Send a redacted [`RpcResponse`] enforcing `max_line_bytes`.
-    pub(super) async fn send_response(&self, response: RpcResponse) -> Result<(), RpcError> {
+    pub(super) async fn send_response(&self, mut response: RpcResponse) -> Result<(), RpcError> {
+        if response.ok && response.method == "config.set" {
+            if let Some(Value::Object(ref mut map)) = response.result {
+                if let Some(key) = map.get("key").and_then(Value::as_str).map(str::to_owned) {
+                    if let Some(value) = map.get_mut("value") {
+                        self.redactor.redact_keyed_value(&key, value);
+                    }
+                }
+            }
+        }
         let fallback_id = response.id.clone();
         let fallback_method = sanitize_error_method(&response.method);
         let frame = RpcFrame::Response(response);
@@ -379,7 +388,7 @@ impl OutboundWire {
         self.send_single_event(session_id, payload).await
     }
 
-    async fn flush_turn_deltas(
+    pub(super) async fn flush_turn_deltas(
         &self,
         session_id: Option<SessionId>,
         turn_id: TurnId,
@@ -420,6 +429,59 @@ impl OutboundWire {
             self.send_single_event(session_id, payload).await?;
         }
         Ok(())
+    }
+
+    /// Flush and evict all active delta streams belonging to `session_id` provided `predicate`
+    /// holds while the delta stream table lock is held.
+    pub(super) async fn flush_session_deltas_if(
+        &self,
+        session_id: Option<SessionId>,
+        predicate: impl FnOnce() -> bool,
+    ) {
+        let flushed = {
+            let mut streams = self.lock_deltas();
+            if !predicate() {
+                return;
+            }
+            let matching_keys: Vec<DeltaStreamKey> = streams
+                .keys()
+                .copied()
+                .filter(|key| key.session_id == session_id)
+                .collect();
+            let mut out = Vec::with_capacity(matching_keys.len());
+            for key in matching_keys {
+                if let Some(mut stream) = streams.remove(&key) {
+                    let tail_bytes = stream.redactor.finish();
+                    stream.utf8_tail.extend_from_slice(&tail_bytes);
+                    let remaining = String::from_utf8_lossy(&stream.utf8_tail).into_owned();
+                    if !remaining.is_empty() {
+                        out.push((key, stream.run_id, remaining));
+                    }
+                }
+            }
+            out
+        };
+
+        for (key, run_id, text) in flushed {
+            let payload = match key.kind {
+                DeltaStreamKind::Text => RpcEventPayload::TextDelta(TextDeltaEvent {
+                    turn_id: key.turn_id,
+                    delta: text,
+                }),
+                DeltaStreamKind::Thinking => RpcEventPayload::ThinkingDelta(ThinkingDeltaEvent {
+                    run_id: run_id.unwrap_or_else(RunId::initial),
+                    turn_id: key.turn_id,
+                    delta: text,
+                }),
+            };
+            if self
+                .send_single_event(key.session_id, payload)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     fn filter_delta_chunk(
@@ -476,6 +538,10 @@ impl OutboundWire {
         if !self.allows_event(&payload) {
             return Ok(());
         }
+        let requires_peer_reply = matches!(
+            payload,
+            RpcEventPayload::PermissionRequest(_) | RpcEventPayload::DialogRequest(_)
+        );
         let seq = self.next_event_seq()?;
         let frame = RpcFrame::Event(RpcEvent::new(seq, session_id, payload));
         match self.encode_redacted_line(&frame) {
@@ -495,7 +561,11 @@ impl OutboundWire {
                     }),
                 ));
                 let fallback_line = self.encode_redacted_line(&fallback)?;
-                self.enqueue_line(fallback_line).await
+                self.enqueue_line(fallback_line).await?;
+                if requires_peer_reply {
+                    return Err(RpcError::FrameTooLarge { size, max });
+                }
+                Ok(())
             }
             Err(error) => Err(error),
         }
@@ -732,5 +802,71 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), RpcErrorCode::LimitExceeded);
+    }
+
+    #[tokio::test]
+    async fn oversized_permission_and_dialog_events_emit_error_and_propagate_frame_too_large() {
+        use oms_contracts::ApprovalSeverity;
+
+        use crate::{
+            error::MIN_ALLOWED_RPC_LINE_BYTES,
+            ids::{RpcApprovalId, RpcDialogId},
+            protocol::{DialogRequestEvent, PermissionRequestEvent, RpcDialogKind},
+        };
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let wire = OutboundWire::new(tx, RpcSecretRedactor::empty(), MIN_ALLOWED_RPC_LINE_BYTES);
+
+        let perm_err = wire
+            .send_event(
+                Some(SessionId::initial()),
+                RpcEventPayload::PermissionRequest(PermissionRequestEvent {
+                    approval_id: RpcApprovalId::new("appr-oversized").unwrap(),
+                    tool_id: "fs.write".to_owned(),
+                    summary: "x".repeat(MIN_ALLOWED_RPC_LINE_BYTES * 2),
+                    severity: ApprovalSeverity::Low,
+                    options: Vec::new(),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(perm_err.code(), RpcErrorCode::FrameTooLarge);
+
+        let perm_wire_line = rx.recv().await.unwrap();
+        let perm_frame: RpcFrame = serde_json::from_str(perm_wire_line.trim()).unwrap();
+        match perm_frame {
+            RpcFrame::Event(event) => match event.payload {
+                RpcEventPayload::Error(err) => assert_eq!(err.code, RpcErrorCode::FrameTooLarge),
+                other => panic!("expected Error(FrameTooLarge) event, got {other:?}"),
+            },
+            other => panic!("expected event frame, got {other:?}"),
+        }
+
+        let dlg_err = wire
+            .send_event(
+                Some(SessionId::initial()),
+                RpcEventPayload::DialogRequest(DialogRequestEvent {
+                    dialog_id: RpcDialogId::new("dlg-oversized").unwrap(),
+                    kind: RpcDialogKind::Input,
+                    title: "y".repeat(MIN_ALLOWED_RPC_LINE_BYTES * 2),
+                    message: None,
+                    options: Vec::new(),
+                    placeholder: None,
+                    timeout_ms: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(dlg_err.code(), RpcErrorCode::FrameTooLarge);
+
+        let dlg_wire_line = rx.recv().await.unwrap();
+        let dlg_frame: RpcFrame = serde_json::from_str(dlg_wire_line.trim()).unwrap();
+        match dlg_frame {
+            RpcFrame::Event(event) => match event.payload {
+                RpcEventPayload::Error(err) => assert_eq!(err.code, RpcErrorCode::FrameTooLarge),
+                other => panic!("expected Error(FrameTooLarge) event, got {other:?}"),
+            },
+            other => panic!("expected event frame, got {other:?}"),
+        }
     }
 }

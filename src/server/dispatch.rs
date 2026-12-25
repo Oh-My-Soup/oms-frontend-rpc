@@ -1,19 +1,24 @@
 //! Command routing and isolated task execution for [`ServerSession`].
 
-use std::{future::Future, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    sync::{Arc, Mutex, PoisonError},
+};
 
-use oms_contracts::SessionId;
+use async_trait::async_trait;
+use oms_contracts::{SessionId, TurnId};
 use serde::Serialize;
 use tokio::task::JoinSet;
 
 use super::{
-    ServerSession, TurnSlot,
+    ServerSession, TurnSlot, TurnSlotGuard,
     line_io::{OutboundWire, sanitize_error_method},
 };
 use crate::{
     error::{
-        MAX_CONCURRENT_RPC_TASKS, MAX_PROMPT_ATTACHMENTS, MAX_TODO_ITEMS, RPC_PROTOCOL_VERSION,
-        RpcError, RpcErrorCode,
+        MAX_ACTIVE_DELTA_STREAMS, MAX_CONCURRENT_RPC_TASKS, MAX_PROMPT_ATTACHMENTS, MAX_TODO_ITEMS,
+        RPC_PROTOCOL_VERSION, RpcError, RpcErrorCode,
     },
     host::{RpcContext, RpcRuntimeHost},
     ids::RpcRequestId,
@@ -21,19 +26,85 @@ use crate::{
         DialogRespondResult, EventFilterResult, HostToolDefinition, HostToolListResult,
         HostToolRegisterResult, HostToolUnregisterResult, HostUriListResult, HostUriRegisterResult,
         HostUriSchemeDefinition, HostUriUnregisterResult, PermissionRespondResult, RpcCommand,
-        RpcHelloResult, RpcPongResult, RpcRequest, RpcResponse, RpcServerCapabilities,
-        SessionInfoParams,
+        RpcEventPayload, RpcHelloResult, RpcPongResult, RpcRequest, RpcResponse,
+        RpcServerCapabilities, SessionInfoParams,
     },
+    security::RpcEventEmitter,
 };
 
-struct TurnSlotGuard {
-    slot: Arc<TurnSlot>,
+/// Task-scoped event emitter recording `(session_id, turn_id)` pairs that emitted streaming
+/// deltas so every completed, failed, or panicked task flushes and evicts its own buffered
+/// delta streams cleanly (`CS-37`).
+struct TurnDeltaTracker {
+    wire: Arc<OutboundWire>,
+    tracked: Mutex<BTreeSet<(Option<SessionId>, TurnId)>>,
 }
 
-impl Drop for TurnSlotGuard {
-    fn drop(&mut self) {
-        self.slot.mark_finished();
+impl TurnDeltaTracker {
+    const fn new(wire: Arc<OutboundWire>) -> Self {
+        Self {
+            wire,
+            tracked: Mutex::new(BTreeSet::new()),
+        }
     }
+
+    fn record(&self, session_id: Option<SessionId>, turn_id: TurnId) {
+        let mut guard = self.tracked.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() < MAX_ACTIVE_DELTA_STREAMS {
+            guard.insert((session_id, turn_id));
+        }
+    }
+
+    fn unrecord(&self, session_id: Option<SessionId>, turn_id: TurnId) {
+        let mut guard = self.tracked.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.remove(&(session_id, turn_id));
+    }
+
+    fn take_tracked(&self) -> Vec<(Option<SessionId>, TurnId)> {
+        let mut guard = self.tracked.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *guard).into_iter().collect()
+    }
+}
+
+#[async_trait]
+impl RpcEventEmitter for TurnDeltaTracker {
+    async fn emit(
+        &self,
+        session_id: Option<SessionId>,
+        payload: RpcEventPayload,
+    ) -> Result<(), RpcError> {
+        let delta_turn = match &payload {
+            RpcEventPayload::TextDelta(delta) => Some(delta.turn_id),
+            RpcEventPayload::ThinkingDelta(delta) => Some(delta.turn_id),
+            _ => None,
+        };
+        let flushed_turn = match &payload {
+            RpcEventPayload::TurnEnd(end) => Some(end.turn_id),
+            RpcEventPayload::Error(err) => err.turn_id,
+            _ => None,
+        };
+        if let Some(turn_id) = delta_turn {
+            self.record(session_id, turn_id);
+        }
+        let result = self.wire.send_event(session_id, payload).await;
+        if let Some(turn_id) = flushed_turn {
+            self.unrecord(session_id, turn_id);
+        }
+        result
+    }
+}
+
+async fn flush_completed_turn_deltas(
+    wire: &OutboundWire,
+    tracker: &TurnDeltaTracker,
+    turn_key: SessionId,
+    turn_guard: &TurnSlotGuard,
+) {
+    for (session_id, turn_id) in tracker.take_tracked() {
+        drop(wire.flush_turn_deltas(session_id, turn_id).await);
+    }
+    wire.flush_session_deltas_if(Some(turn_key), || turn_guard.is_sole_active())
+        .await;
 }
 
 impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
@@ -127,20 +198,26 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 if !self.check_task_capacity(id.as_ref(), &method).await? {
                     return Ok(());
                 }
-                let slot = if has_active_turn {
-                    None
-                } else {
-                    let fresh = Arc::new(TurnSlot::new());
-                    self.active_turns.insert(turn_key, Arc::clone(&fresh));
-                    Some(fresh)
+                let turn_guard = match self.acquire_turn_slot(turn_key) {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        self.wire
+                            .send_response(RpcResponse::err(id, method, error.to_wire_body()))
+                            .await?;
+                        return Ok(());
+                    }
                 };
                 let host = Arc::clone(&self.host);
-                let task_ctx = self.ctx.clone();
+                let delta_tracker = Arc::new(TurnDeltaTracker::new(Arc::clone(&self.wire)));
+                let task_ctx = self
+                    .ctx
+                    .with_emitter(Arc::clone(&delta_tracker) as Arc<dyn RpcEventEmitter>);
                 let task_wire = Arc::clone(&self.wire);
                 self.tasks.spawn(async move {
-                    let turn_guard = slot.map(|turn_slot| TurnSlotGuard { slot: turn_slot });
                     let outcome =
                         run_isolated(async move { host.prompt(params, task_ctx).await }).await;
+                    flush_completed_turn_deltas(&task_wire, &delta_tracker, turn_key, &turn_guard)
+                        .await;
                     drop(turn_guard);
                     send_typed_result(&task_wire, id, method, outcome).await;
                 });
@@ -181,15 +258,26 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 if !self.check_task_capacity(id.as_ref(), &method).await? {
                     return Ok(());
                 }
-                let fresh = Arc::new(TurnSlot::new());
-                self.active_turns.insert(turn_key, Arc::clone(&fresh));
+                let turn_guard = match self.acquire_turn_slot(turn_key) {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        self.wire
+                            .send_response(RpcResponse::err(id, method, error.to_wire_body()))
+                            .await?;
+                        return Ok(());
+                    }
+                };
                 let host = Arc::clone(&self.host);
-                let task_ctx = self.ctx.clone();
+                let delta_tracker = Arc::new(TurnDeltaTracker::new(Arc::clone(&self.wire)));
+                let task_ctx = self
+                    .ctx
+                    .with_emitter(Arc::clone(&delta_tracker) as Arc<dyn RpcEventEmitter>);
                 let task_wire = Arc::clone(&self.wire);
                 self.tasks.spawn(async move {
-                    let turn_guard = TurnSlotGuard { slot: fresh };
                     let outcome =
                         run_isolated(async move { host.retry(params, task_ctx).await }).await;
+                    flush_completed_turn_deltas(&task_wire, &delta_tracker, turn_key, &turn_guard)
+                        .await;
                     drop(turn_guard);
                     send_typed_result(&task_wire, id, method, outcome).await;
                 });
@@ -264,6 +352,15 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
         }
     }
 
+    fn acquire_turn_slot(&mut self, turn_key: SessionId) -> Result<TurnSlotGuard, RpcError> {
+        let slot = Arc::clone(
+            self.active_turns
+                .entry(turn_key)
+                .or_insert_with(|| Arc::new(TurnSlot::new())),
+        );
+        slot.acquire()
+    }
+
     async fn check_task_capacity(
         &mut self,
         id: Option<&RpcRequestId>,
@@ -300,10 +397,17 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
         if !self.check_task_capacity(id.as_ref(), &method).await? {
             return Ok(());
         }
-        let future = call(Arc::clone(&self.host), self.ctx.clone());
+        let delta_tracker = Arc::new(TurnDeltaTracker::new(Arc::clone(&self.wire)));
+        let task_ctx = self
+            .ctx
+            .with_emitter(Arc::clone(&delta_tracker) as Arc<dyn RpcEventEmitter>);
+        let future = call(Arc::clone(&self.host), task_ctx);
         let task_wire = Arc::clone(&self.wire);
         self.tasks.spawn(async move {
             let outcome = run_isolated(future).await;
+            for (session_id, turn_id) in delta_tracker.take_tracked() {
+                drop(task_wire.flush_turn_deltas(session_id, turn_id).await);
+            }
             send_typed_result(&task_wire, id, method, outcome).await;
         });
         Ok(())
@@ -611,10 +715,17 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 if let Err(error) = validate_config_key(&params.key) {
                     return RpcResponse::err(id, method, error.to_wire_body());
                 }
-                self.call_inline(id, method, move |host, ctx| async move {
-                    host.config_set(params, ctx).await
-                })
-                .await
+                let requested_key = params.key.clone();
+                let host = Arc::clone(&self.host);
+                let ctx = self.ctx.clone();
+                let mut outcome =
+                    run_isolated(async move { host.config_set(params, ctx).await }).await;
+                if let Ok(ref mut result) = outcome {
+                    self.ctx
+                        .redact_keyed_value(&requested_key, &mut result.value);
+                    self.ctx.redact_keyed_value(&result.key, &mut result.value);
+                }
+                to_response(id, method, outcome)
             }
             RpcCommand::ContextInspect(params) => {
                 self.call_inline(id, method, move |host, ctx| async move {
