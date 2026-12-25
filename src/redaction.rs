@@ -2,6 +2,8 @@
 //! (`oms_security_runtime::StreamingLiteralRedactor`) with deterministic pattern and JSON field
 //! scrubbing (`CS-54`, `CS-55`, `CS-56`, `R19`).
 
+mod streaming;
+
 use std::fmt;
 
 use oms_security_runtime::{
@@ -10,13 +12,17 @@ use oms_security_runtime::{
 };
 use serde_json::Value;
 
+pub(crate) use self::streaming::StreamingDeltaRedactor;
+#[cfg(test)]
+pub(crate) use self::streaming::take_valid_utf8_prefix;
+
 /// Canonical sentinel emitted whenever secret material is scrubbed from outbound RPC frames.
 pub const RPC_REDACTION_SENTINEL: &str = "[REDACTED]";
 
 /// Maximum JSON nesting depth traversed during recursive value redaction (`CS-37`).
 const MAX_JSON_REDACTION_DEPTH: usize = 64;
 
-const KNOWN_SECRET_PREFIXES: &[&str] = &[
+pub(super) const KNOWN_SECRET_PREFIXES: &[&str] = &[
     "sk-proj-",
     "sk-ant-",
     "sk-live-",
@@ -39,7 +45,7 @@ const KNOWN_SECRET_PREFIXES: &[&str] = &[
     "xoxa-",
 ];
 
-const SENSITIVE_FIELD_NAMES: &[&str] = &[
+pub(super) const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "aws_secret_access_key",
     "proxy-authorization",
     "awssecretaccesskey",
@@ -52,7 +58,10 @@ const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "awssessiontoken",
     "secretaccesskey",
     "dpopprivatekey",
+    "signing_secret",
+    "signing-secret",
     "x-access-token",
+    "signingsecret",
     "x-secret-key",
     "x-auth-token",
     "authorization",
@@ -86,6 +95,10 @@ const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "secretkey",
     "authtoken",
     "apisecret",
+    "passphrase",
+    "set-cookie",
+    "set_cookie",
+    "setcookie",
     "x-api-key",
     "password",
     "id_token",
@@ -95,6 +108,7 @@ const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "idtoken",
     "apikey",
     "passwd",
+    "cookie",
     "secret",
     "token",
 ];
@@ -323,13 +337,54 @@ fn is_sensitive_json_key(raw_key: &str) -> bool {
     })
 }
 
-fn redact_patterns(input: &str) -> String {
+pub(super) fn redact_patterns(input: &str) -> String {
     let after_pem = redact_pem_private_keys(input);
+    let after_urls = redact_url_userinfo(&after_pem);
     let mut output_lines = Vec::new();
-    for line in after_pem.split('\n') {
+    for line in after_urls.split('\n') {
         output_lines.push(redact_line_patterns(line));
     }
     output_lines.join("\n")
+}
+
+/// Redact `scheme://user:pass@host` credentials to `scheme://[REDACTED]@host` without letting a
+/// slashless URL consume subsequent URLs or email addresses across punctuation delimiters.
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let before_scheme = rest.get(..scheme_pos + 3).unwrap_or_default();
+        out.push_str(before_scheme);
+        let after_scheme = rest.get(scheme_pos + 3..).unwrap_or_default();
+
+        let authority_end = after_scheme
+            .find(is_url_authority_delimiter)
+            .unwrap_or(after_scheme.len());
+        let authority = after_scheme.get(..authority_end).unwrap_or_default();
+
+        if let Some(at_pos) = authority.rfind('@') {
+            if at_pos > 0 {
+                out.push_str(RPC_REDACTION_SENTINEL);
+                out.push_str(authority.get(at_pos..).unwrap_or_default());
+            } else {
+                out.push_str(authority);
+            }
+        } else {
+            out.push_str(authority);
+        }
+
+        rest = after_scheme.get(authority_end..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(super) const fn is_url_authority_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '/' | '?' | '#' | '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '\\' | '`'
+        )
 }
 
 fn redact_pem_private_keys(text: &str) -> String {
@@ -382,7 +437,7 @@ fn redact_pem_private_keys(text: &str) -> String {
     out
 }
 
-fn is_private_key_pem_label(label: &str) -> bool {
+pub(super) fn is_private_key_pem_label(label: &str) -> bool {
     !label.is_empty()
         && label.len() <= 64
         && label.contains("PRIVATE KEY")
@@ -409,7 +464,7 @@ fn redact_line_patterns(line: &str) -> String {
         }
 
         if at_word_boundary {
-            if let Some((prefix_len, secret_len)) = match_bearer_token(remaining) {
+            if let Some((prefix_len, secret_len)) = match_auth_scheme_token(remaining, prev_byte) {
                 out.push_str(remaining.get(..prefix_len).unwrap_or_default());
                 out.push_str(RPC_REDACTION_SENTINEL);
                 pos = pos.saturating_add(prefix_len).saturating_add(secret_len);
@@ -433,23 +488,100 @@ fn redact_line_patterns(line: &str) -> String {
     out
 }
 
-fn match_bearer_token(text: &str) -> Option<(usize, usize)> {
-    if text.len() <= 6 || !text.get(..6)?.eq_ignore_ascii_case("bearer") {
+fn match_auth_scheme_token(text: &str, prev_byte: Option<u8>) -> Option<(usize, usize)> {
+    if prev_byte.is_some_and(|prev| prev.is_ascii_alphanumeric() || matches!(prev, b'-' | b'_')) {
         return None;
     }
-    let after_word = text.get(6..)?;
+    let (scheme_len, is_basic) = if text.len() > 6 && text.get(..6)?.eq_ignore_ascii_case("bearer")
+    {
+        (6, false)
+    } else if text.len() > 5 && text.get(..5)?.eq_ignore_ascii_case("basic") {
+        (5, true)
+    } else {
+        return None;
+    };
+    let after_word = text.get(scheme_len..)?;
     let trimmed = after_word.trim_start_matches([' ', '\t']);
     let ws_len = after_word.len().saturating_sub(trimmed.len());
     if ws_len == 0 {
         return None;
     }
-    let prefix_len = 6usize.saturating_add(ws_len);
+    let prefix_len = scheme_len.saturating_add(ws_len);
     let val_start = text.get(prefix_len..)?;
-    if val_start.starts_with(RPC_REDACTION_SENTINEL) {
+    let token_len = take_token_len_allowing_sentinel(val_start);
+    let candidate = val_start.get(..token_len)?;
+    if candidate == RPC_REDACTION_SENTINEL {
         return None;
     }
-    let token_len = take_token_len(val_start);
-    (token_len >= MIN_REDACTED_KEY_BYTES).then_some((prefix_len, token_len))
+    if is_basic {
+        let is_basic_cred =
+            looks_like_basic_credential(candidate) || candidate.starts_with(RPC_REDACTION_SENTINEL);
+        is_basic_cred.then_some((prefix_len, token_len))
+    } else {
+        let min_ok =
+            token_len >= MIN_REDACTED_KEY_BYTES || candidate.starts_with(RPC_REDACTION_SENTINEL);
+        min_ok.then_some((prefix_len, token_len))
+    }
+}
+
+fn looks_like_basic_credential(token: &str) -> bool {
+    if token.len() < 4 {
+        return false;
+    }
+    if decode_base64_contains_colon(token) {
+        return true;
+    }
+    if token.len() < 12 {
+        return false;
+    }
+    let has_upper = token.bytes().any(|byte| byte.is_ascii_uppercase());
+    let has_lower = token.bytes().any(|byte| byte.is_ascii_lowercase());
+    let has_digit_or_sym = token
+        .bytes()
+        .any(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-'));
+    has_upper && (has_lower || has_digit_or_sym)
+}
+
+fn decode_base64_contains_colon(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() > 256 || bytes.len() % 4 == 1 {
+        return false;
+    }
+    let mut vals = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return false,
+        };
+        vals.push(val);
+    }
+    let mut decoded = Vec::with_capacity((vals.len() * 3) / 4);
+    for chunk in vals.chunks(4) {
+        if let (Some(&b0), Some(&b1)) = (chunk.first(), chunk.get(1)) {
+            decoded.push((b0 << 2) | (b1 >> 4));
+            if let Some(&b2) = chunk.get(2) {
+                decoded.push((b1 << 4) | (b2 >> 2));
+                if let Some(&b3) = chunk.get(3) {
+                    decoded.push((b2 << 6) | b3);
+                }
+            }
+        }
+    }
+    let Some(colon_pos) = decoded.iter().position(|&byte| byte == b':') else {
+        return false;
+    };
+    colon_pos > 0
+        && colon_pos.saturating_add(1) < decoded.len()
+        && decoded
+            .iter()
+            .all(|&byte| byte.is_ascii_graphic() || byte == b' ')
 }
 
 fn match_known_secret_prefix(text: &str) -> Option<usize> {
@@ -477,8 +609,12 @@ enum ValueQuote {
 }
 
 fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usize, usize)> {
+    let is_camel_boundary = prev_byte.is_some_and(|prev| {
+        (prev.is_ascii_lowercase() || prev.is_ascii_digit())
+            && text.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+    });
     if let Some(prev) = prev_byte {
-        if prev.is_ascii_alphanumeric() {
+        if prev.is_ascii_alphanumeric() && !is_camel_boundary {
             return None;
         }
     }
@@ -543,17 +679,20 @@ fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usiz
     };
 
     let val_start = text.get(consumed..)?;
-    if val_start.starts_with(RPC_REDACTION_SENTINEL) {
-        return None;
-    }
 
     match quote {
         ValueQuote::Plain(quote_byte) => {
             let val_len = scan_plain_quoted_len(val_start, quote_byte);
+            if val_start.get(..val_len) == Some(RPC_REDACTION_SENTINEL) {
+                return None;
+            }
             (val_len >= 1).then_some((consumed, val_len))
         }
         ValueQuote::Escaped(quote_byte) => {
             let val_len = scan_escaped_quoted_len(val_start, quote_byte);
+            if val_start.get(..val_len) == Some(RPC_REDACTION_SENTINEL) {
+                return None;
+            }
             (val_len >= 1).then_some((consumed, val_len))
         }
         ValueQuote::None => {
@@ -568,15 +707,59 @@ fn match_sensitive_assignment(text: &str, prev_byte: Option<u8>) -> Option<(usiz
                     .bytes()
                     .take_while(|&byte| !matches!(byte, b'\r' | b'\n' | b',' | b';' | b'}' | b']'))
                     .count()
+            } else if matches!(key, "cookie" | "set-cookie" | "set_cookie" | "setcookie") {
+                scan_unquoted_cookie_header_len(val_start)
             } else {
-                take_token_len(val_start)
+                take_token_len_allowing_sentinel(val_start)
             };
-            if val_start.get(..val_len) == Some("null") {
+            let matched_val = val_start.get(..val_len)?;
+            if matched_val == "null" || matched_val == RPC_REDACTION_SENTINEL {
                 return None;
             }
-            (val_len >= 4).then_some((consumed, val_len))
+            let min_ok = val_len >= 4
+                || (matches!(key, "cookie" | "set-cookie" | "set_cookie" | "setcookie")
+                    && val_len >= 3
+                    && matched_val.contains('='));
+            min_ok.then_some((consumed, val_len))
         }
     }
+}
+
+fn scan_unquoted_cookie_header_len(val_start: &str) -> usize {
+    let bytes = val_start.as_bytes();
+    let mut idx = 0usize;
+    let mut in_quotes = false;
+    while let Some(&byte) = bytes.get(idx) {
+        if matches!(byte, b'\r' | b'\n') {
+            break;
+        }
+        if in_quotes {
+            if byte == b'\\' && idx.saturating_add(1) < bytes.len() {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            if byte == b'"' {
+                in_quotes = false;
+            }
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        if matches!(byte, b'}' | b']') {
+            break;
+        }
+        if byte == b'"' {
+            in_quotes = true;
+        }
+        idx = idx.saturating_add(1);
+    }
+    while idx > 0
+        && bytes
+            .get(idx.saturating_sub(1))
+            .is_some_and(u8::is_ascii_whitespace)
+    {
+        idx = idx.saturating_sub(1);
+    }
+    idx
 }
 
 fn scan_plain_quoted_len(val_start: &str, quote_byte: u8) -> usize {
@@ -629,7 +812,7 @@ enum ContainerQuote {
     Escaped,
 }
 
-fn balanced_json_container_len(val_start: &str) -> Option<usize> {
+pub(super) fn balanced_json_container_len(val_start: &str) -> Option<usize> {
     let bytes = val_start.as_bytes();
     let first = bytes.first().copied()?;
     if !matches!(first, b'{' | b'[') {
@@ -701,12 +884,31 @@ fn balanced_json_container_len(val_start: &str) -> Option<usize> {
     None
 }
 
-fn take_token_len(text: &str) -> usize {
+pub(super) fn take_token_len(text: &str) -> usize {
     text.bytes()
         .take_while(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'/' | b'+' | b'=')
         })
         .count()
+}
+
+/// Like [`take_token_len`], but continues across embedded `[REDACTED]` sentinels so a partially
+/// literal-redacted prefix (e.g. `Bearer [REDACTED]_REAL_TOKEN`) never leaks its trailing suffix.
+pub(super) fn take_token_len_allowing_sentinel(text: &str) -> usize {
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let rest = text.get(pos..).unwrap_or_default();
+        if rest.starts_with(RPC_REDACTION_SENTINEL) {
+            pos = pos.saturating_add(RPC_REDACTION_SENTINEL.len());
+            continue;
+        }
+        let step = take_token_len(rest);
+        if step == 0 {
+            break;
+        }
+        pos = pos.saturating_add(step);
+    }
+    pos
 }
 
 #[cfg(test)]

@@ -2729,3 +2729,433 @@ async fn session_branch_rejects_nonexistent_from_entry_id_without_mutating_state
     let _ = client.close_input().await;
     server_task.await.unwrap().unwrap();
 }
+
+// ============================================================================
+// Streaming pattern & cross-line PEM redaction with default (0-literal) redactor
+// ============================================================================
+
+struct ChunkSplitPatternHost;
+
+#[async_trait]
+impl RpcRuntimeHost for ChunkSplitPatternHost {
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        ctx: RpcContext,
+    ) -> Result<PromptResult, RpcError> {
+        let sid = params.session_id.unwrap_or_else(SessionId::initial);
+        let run_id = RunId::initial();
+        let turn_id = TurnId::initial();
+
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::TurnStart(TurnStartEvent { run_id, turn_id }),
+        )
+        .await?;
+
+        let text_chunks = [
+            "key1: -----BEG",
+            "IN RSA PRIVATE KEY-----\n",
+            "MIIEFAKEBODYLINE1234567890\n",
+            "SECONDLINE_SECRET_PEM_BYTES\n",
+            "-----END RSA PRI",
+            "VATE KEY-----\n",
+            "hdr: Authorization: Bea",
+            "rer eyJhbGciOiJIUzI1NiJ9.payload_secret.sig_value\n",
+            "api: sk-pr",
+            "oj-0123456789abcdef99\n",
+            "db: postgres://admin:SuperSecretPass99",
+            "@db.internal:5432/prod ",
+            r#"json: {"dbPass"#,
+            r#"word":"InlineCamelSecret77","oauthAccess"#,
+            r#"Token":"OauthCamelSecret88","signing_secret":"SigSec44","passphrase":"PassPhrase55"}"#,
+            "\nauth2: Basic dXNlcjpwYXNzOTk= ",
+            "hdr2: Cookie: sid=cookie_sec_11; ",
+            "csrf=\"semi;cookie_sec_22\"\n",
+            "unterminated: -----BEGIN EC PRIVATE KEY-----\nUNTERMINATED_PEM_BODY_NEVER_LEAK",
+        ];
+        for chunk in text_chunks {
+            ctx.emit_event(
+                Some(sid),
+                RpcEventPayload::TextDelta(TextDeltaEvent {
+                    turn_id,
+                    delta: chunk.to_owned(),
+                }),
+            )
+            .await?;
+        }
+
+        // Also verify `thinking.delta` scrubs chunk-split PEM & API keys.
+        for chunk in [
+            "plan -----BEGIN PRIVATE KEY-----\n",
+            "THINKING_PEM_SECRET_XYZ\n",
+            "-----END PRIVATE KEY-----\n",
+            "tok=sk-ant-",
+            "thinkingsecret0123456789 done",
+        ] {
+            ctx.emit_event(
+                Some(sid),
+                RpcEventPayload::ThinkingDelta(ThinkingDeltaEvent {
+                    run_id,
+                    turn_id,
+                    delta: chunk.to_owned(),
+                }),
+            )
+            .await?;
+        }
+
+        ctx.emit_event(
+            Some(sid),
+            RpcEventPayload::TurnEnd(TurnEndEvent {
+                run_id,
+                turn_id,
+                finish_reason: ProviderFinishReason::Stop,
+            }),
+        )
+        .await?;
+
+        Ok(PromptResult {
+            session_id: sid,
+            run_id,
+            turn_id,
+            finish_reason: Some(ProviderFinishReason::Stop),
+            queued: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn default_redactor_scrubs_chunk_split_pem_bearer_basic_urls_and_camel_case_deltas() {
+    // Use RpcServerConfig::default() with ZERO registered literals (max_holdback_bytes() == 0).
+    let (mut client, server_task) =
+        RpcTestClient::spawn_server(Arc::new(ChunkSplitPatternHost), RpcServerConfig::default());
+
+    let prompt_id = client
+        .send_request(
+            "prompt",
+            &PromptParams {
+                session_id: Some(SessionId::initial()),
+                text: "stream split patterns".to_owned(),
+                attachments: Vec::new(),
+                streaming_behavior: None,
+            },
+        )
+        .await;
+
+    let mut wire_lines = Vec::new();
+    loop {
+        let line = client.read_raw_line().await.unwrap();
+        let frame: RpcFrame = serde_json::from_str(line.trim()).unwrap();
+        wire_lines.push(line);
+        if matches!(frame, RpcFrame::Response(ref resp) if resp.id.as_ref() == Some(&prompt_id)) {
+            break;
+        }
+    }
+
+    let wire = wire_lines.join("");
+    for forbidden in [
+        "MIIEFAKEBODYLINE1234567890",
+        "SECONDLINE_SECRET_PEM_BYTES",
+        "eyJhbGciOiJIUzI1NiJ9",
+        "payload_secret",
+        "0123456789abcdef99",
+        "SuperSecretPass99",
+        "InlineCamelSecret77",
+        "OauthCamelSecret88",
+        "SigSec44",
+        "PassPhrase55",
+        "dXNlcjpwYXNzOTk=",
+        "cookie_sec_11",
+        "cookie_sec_22",
+        "UNTERMINATED_PEM_BODY_NEVER_LEAK",
+        "THINKING_PEM_SECRET_XYZ",
+        "thinkingsecret0123456789",
+    ] {
+        assert!(
+            !wire.contains(forbidden),
+            "chunk-split secret `{forbidden}` leaked on wire with default redactor:\n{wire}"
+        );
+    }
+    assert!(wire.contains(RPC_REDACTION_SENTINEL));
+
+    // Also verify standalone RpcSecretRedactor::redact_str for URL userinfo, camelCase JSON
+    // strings, Basic auth, passphrase, signing_secret, Cookie/Set-Cookie, and safe prose.
+    let redactor = RpcSecretRedactor::empty();
+    let url_json = r#"{"endpoint":"https://api.example.com","db":"postgres://admin:SuperSecretPass99@db.internal:5432/prod"}"#;
+    let scrubbed_url = redactor.redact_str(url_json);
+    assert_eq!(
+        scrubbed_url,
+        r#"{"endpoint":"https://api.example.com","db":"postgres://[REDACTED]@db.internal:5432/prod"}"#
+    );
+    assert_eq!(redactor.redact_str(&scrubbed_url), scrubbed_url);
+
+    let camel_inline = r#"{"dbPassword":"MySecret99","oauthAccessToken":"RawTok99","passphrase":"P99","signing_secret":"S99","estimatedTokens":42,"secretHandle":"h1"}"#;
+    let scrubbed_camel = redactor.redact_str(camel_inline);
+    assert!(!scrubbed_camel.contains("MySecret99"));
+    assert!(!scrubbed_camel.contains("RawTok99"));
+    assert!(!scrubbed_camel.contains("P99"));
+    assert!(!scrubbed_camel.contains("S99"));
+    assert!(scrubbed_camel.contains(r#""estimatedTokens":42"#));
+    assert!(scrubbed_camel.contains(r#""secretHandle":"h1""#));
+    assert_eq!(redactor.redact_str(&scrubbed_camel), scrubbed_camel);
+
+    let basic_auth = "Basic dXNlcjpwYXNz and Basic authentication prose";
+    let scrubbed_basic = redactor.redact_str(basic_auth);
+    assert_eq!(
+        scrubbed_basic,
+        "Basic [REDACTED] and Basic authentication prose"
+    );
+    assert_eq!(redactor.redact_str(&scrubbed_basic), scrubbed_basic);
+
+    let _ = client.close_input().await;
+    server_task.await.unwrap().unwrap();
+}
+
+// ============================================================================
+// Non-blocking dispatch for all RpcRuntimeHost commands (no read-loop deadlock)
+// ============================================================================
+
+struct CallbackAndLockContentionHost {
+    inner: InMemoryRpcHost,
+    session_lock: Arc<tokio::sync::Mutex<()>>,
+    prompt_acquired_lock: Arc<Notify>,
+    delete_approved: AtomicBool,
+    config_confirmed: AtomicBool,
+}
+
+#[async_trait]
+impl RpcRuntimeHost for CallbackAndLockContentionHost {
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        ctx: RpcContext,
+    ) -> Result<PromptResult, RpcError> {
+        let sid = params.session_id.unwrap_or_else(SessionId::initial);
+        let _lock = self.session_lock.lock().await;
+        self.prompt_acquired_lock.notify_one();
+        let decision = ctx
+            .request_permission(build_approval_request(
+                "appr-prompt-under-lock",
+                ApprovalSeverity::Medium,
+                vec![CapabilitySpec::FsWrite {
+                    root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+                    subpath: None,
+                    max_write_bytes: Some(512),
+                }],
+                SpeculationClass::None,
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(decision, ApprovalDecision::ApprovedOnce { .. }));
+        Ok(PromptResult {
+            session_id: sid,
+            run_id: RunId::initial(),
+            turn_id: TurnId::initial(),
+            finish_reason: Some(ProviderFinishReason::Stop),
+            queued: false,
+        })
+    }
+
+    async fn session_info(
+        &self,
+        params: SessionInfoParams,
+        ctx: RpcContext,
+    ) -> Result<SessionInfoResult, RpcError> {
+        let _lock = self.session_lock.lock().await;
+        self.inner.session_info(params, ctx).await
+    }
+
+    async fn session_delete(
+        &self,
+        params: oms_frontend_rpc::SessionDeleteParams,
+        ctx: RpcContext,
+    ) -> Result<oms_frontend_rpc::SessionDeleteResult, RpcError> {
+        let decision = ctx
+            .request_permission(build_approval_request(
+                "appr-session-delete",
+                ApprovalSeverity::Medium,
+                vec![CapabilitySpec::FsWrite {
+                    root_handle: ResourceHandleId::new("workspace-root").unwrap(),
+                    subpath: None,
+                    max_write_bytes: Some(512),
+                }],
+                SpeculationClass::None,
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(decision, ApprovalDecision::ApprovedOnce { .. }));
+        self.delete_approved.store(true, Ordering::SeqCst);
+        Ok(oms_frontend_rpc::SessionDeleteResult {
+            session_id: params.session_id,
+            deleted: true,
+        })
+    }
+
+    async fn config_set(
+        &self,
+        params: ConfigSetParams,
+        ctx: RpcContext,
+    ) -> Result<ConfigSetResult, RpcError> {
+        let reply = ctx
+            .request_dialog(DialogPrompt {
+                session_id: None,
+                kind: RpcDialogKind::Confirm,
+                title: "Confirm config change".to_owned(),
+                message: None,
+                options: Vec::new(),
+                placeholder: None,
+                timeout: None,
+            })
+            .await?;
+        assert_eq!(
+            reply,
+            oms_frontend_rpc::RpcDialogResponse::Confirmed { confirmed: true }
+        );
+        self.config_confirmed.store(true, Ordering::SeqCst);
+        Ok(ConfigSetResult {
+            key: params.key,
+            value: params.value,
+        })
+    }
+}
+
+#[tokio::test]
+async fn non_turn_host_commands_run_concurrently_without_deadlocking_callbacks_or_session_locks() {
+    let prompt_acquired_lock = Arc::new(Notify::new());
+    let host = Arc::new(CallbackAndLockContentionHost {
+        inner: InMemoryRpcHost::new(),
+        session_lock: Arc::new(tokio::sync::Mutex::new(())),
+        prompt_acquired_lock: Arc::clone(&prompt_acquired_lock),
+        delete_approved: AtomicBool::new(false),
+        config_confirmed: AtomicBool::new(false),
+    });
+    let (mut client, server_task) =
+        RpcTestClient::spawn_server(Arc::clone(&host), RpcServerConfig::default());
+
+    // 1. `session.delete` calling `ctx.request_permission` completes without deadlocking read loop.
+    let del_id = client
+        .send_request(
+            "session.delete",
+            &oms_frontend_rpc::SessionDeleteParams {
+                session_id: SessionId::new(9),
+            },
+        )
+        .await;
+    let del_approval_id = match client.read_frame().await.unwrap() {
+        RpcFrame::Event(RpcEvent {
+            payload: RpcEventPayload::PermissionRequest(perm),
+            ..
+        }) => perm.approval_id,
+        other => panic!("expected permission.request for session.delete, got {other:?}"),
+    };
+    let (perm_ack, _) = client
+        .call(
+            "permission.respond",
+            &PermissionRespondParams {
+                approval_id: del_approval_id,
+                outcome: RpcPermissionOutcome::Selected {
+                    option_id: "allow_once".to_owned(),
+                },
+            },
+        )
+        .await;
+    assert!(perm_ack.ok);
+    let (del_resp, _) = client.wait_for_response(&del_id).await;
+    assert!(del_resp.ok);
+    assert!(host.delete_approved.load(Ordering::SeqCst));
+
+    // 2. `config.set` calling `ctx.request_dialog` completes without deadlocking read loop.
+    let cfg_id = client
+        .send_request(
+            "config.set",
+            &ConfigSetParams {
+                key: "ui.theme".to_owned(),
+                value: json!("dark"),
+            },
+        )
+        .await;
+    let dialog_id = match client.read_frame().await.unwrap() {
+        RpcFrame::Event(RpcEvent {
+            payload: RpcEventPayload::DialogRequest(dlg),
+            ..
+        }) => dlg.dialog_id,
+        other => panic!("expected dialog.request for config.set, got {other:?}"),
+    };
+    let (dlg_ack, _) = client
+        .call(
+            "dialog.respond",
+            &oms_frontend_rpc::DialogRespondParams {
+                dialog_id,
+                response: oms_frontend_rpc::RpcDialogResponse::Confirmed { confirmed: true },
+            },
+        )
+        .await;
+    assert!(dlg_ack.ok);
+    let (cfg_resp, _) = client.wait_for_response(&cfg_id).await;
+    assert!(cfg_resp.ok);
+    assert!(host.config_confirmed.load(Ordering::SeqCst));
+
+    // 3. `prompt` holds `session_lock` while awaiting `permission.respond`, and client sends
+    //    `session.info` (which contends on `session_lock`) BEFORE sending `permission.respond`.
+    //    Because `session.info` runs off the read loop, `permission.respond` is still delivered
+    //    and BOTH requests finish cleanly instead of deadlocking.
+    let prompt_id = client
+        .send_request(
+            "prompt",
+            &PromptParams {
+                session_id: Some(SessionId::initial()),
+                text: "hold session lock".to_owned(),
+                attachments: Vec::new(),
+                streaming_behavior: None,
+            },
+        )
+        .await;
+    prompt_acquired_lock.notified().await;
+    let prompt_approval_id = match client.read_frame().await.unwrap() {
+        RpcFrame::Event(RpcEvent {
+            payload: RpcEventPayload::PermissionRequest(perm),
+            ..
+        }) => perm.approval_id,
+        other => panic!("expected permission.request for prompt, got {other:?}"),
+    };
+
+    // Send contending `session.info` BEFORE answering the approval.
+    let info_id = client
+        .send_request(
+            "session.info",
+            &SessionInfoParams {
+                session_id: Some(SessionId::initial()),
+            },
+        )
+        .await;
+    // Now answer `permission.respond` — must not be blocked behind `session.info`!
+    let perm_id = client
+        .send_request(
+            "permission.respond",
+            &PermissionRespondParams {
+                approval_id: prompt_approval_id,
+                outcome: RpcPermissionOutcome::Selected {
+                    option_id: "allow_once".to_owned(),
+                },
+            },
+        )
+        .await;
+
+    let mut completed = Vec::new();
+    while completed.len() < 3 {
+        match client.read_frame().await.unwrap() {
+            RpcFrame::Response(resp) => {
+                assert!(resp.ok, "unexpected error response: {resp:?}");
+                completed.push(resp.id.unwrap());
+            }
+            RpcFrame::Event(_) => {}
+            other @ RpcFrame::Request(_) => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    assert!(completed.contains(&prompt_id));
+    assert!(completed.contains(&info_id));
+    assert!(completed.contains(&perm_id));
+
+    let _ = client.close_input().await;
+    server_task.await.unwrap().unwrap();
+}

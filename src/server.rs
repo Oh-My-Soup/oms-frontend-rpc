@@ -6,7 +6,7 @@ mod line_io;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -15,7 +15,7 @@ use std::{
 use oms_contracts::SessionId;
 use tokio::{
     io::{AsyncBufRead, AsyncWrite},
-    sync::{mpsc, oneshot},
+    sync::{Mutex as AsyncMutex, mpsc, oneshot},
     task::JoinSet,
 };
 
@@ -249,13 +249,15 @@ struct ServerSession<H: RpcRuntimeHost> {
     max_line_bytes: usize,
     wire: Arc<OutboundWire>,
     tool_registry: Arc<HostToolRegistry>,
+    tool_registry_op_lock: Arc<AsyncMutex<()>>,
     uri_registry: Arc<HostUriRegistry>,
+    uri_registry_op_lock: Arc<AsyncMutex<()>>,
     reverse_bridge: Arc<ReverseRpcBridge>,
     dialog_broker: Arc<DialogBroker>,
     permission_gate: Arc<RpcPermissionGate>,
     ctx: RpcContext,
-    fallback_active_session: SessionId,
-    active_turns: BTreeMap<SessionId, Arc<TurnSlot>>,
+    fallback_active_session: Arc<Mutex<SessionId>>,
+    active_turns: Arc<Mutex<BTreeMap<SessionId, Arc<TurnSlot>>>>,
     tasks: JoinSet<()>,
 }
 
@@ -302,13 +304,15 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
             max_line_bytes,
             wire,
             tool_registry,
+            tool_registry_op_lock: Arc::new(AsyncMutex::new(())),
             uri_registry,
+            uri_registry_op_lock: Arc::new(AsyncMutex::new(())),
             reverse_bridge,
             dialog_broker,
             permission_gate,
             ctx,
-            fallback_active_session: SessionId::initial(),
-            active_turns: BTreeMap::new(),
+            fallback_active_session: Arc::new(Mutex::new(SessionId::initial())),
+            active_turns: Arc::new(Mutex::new(BTreeMap::new())),
             tasks: JoinSet::new(),
         }
     }
@@ -325,7 +329,10 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
 
     pub(super) fn reap_finished_tasks(&mut self) {
         while self.tasks.try_join_next().is_some() {}
-        self.active_turns.retain(|_, slot| !slot.is_finished());
+        self.active_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, slot| !slot.is_finished());
     }
 
     async fn run_read_loop<R: AsyncBufRead + Unpin + Send>(

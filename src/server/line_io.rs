@@ -11,7 +11,6 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{RunId, SessionId, TurnId};
-use oms_security_runtime::StreamingLiteralRedactor;
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
@@ -28,7 +27,7 @@ use crate::{
         ErrorEvent, RpcEvent, RpcEventPayload, RpcFrame, RpcRequest, RpcResponse, TextDeltaEvent,
         ThinkingDeltaEvent,
     },
-    redaction::{RPC_REDACTION_SENTINEL, RpcSecretRedactor},
+    redaction::{RPC_REDACTION_SENTINEL, RpcSecretRedactor, StreamingDeltaRedactor},
     security::RpcEventEmitter,
 };
 
@@ -181,9 +180,8 @@ struct DeltaStreamKey {
 }
 
 struct ActiveDeltaStream {
-    redactor: StreamingLiteralRedactor,
+    redactor: StreamingDeltaRedactor,
     run_id: Option<RunId>,
-    utf8_tail: Vec<u8>,
 }
 
 /// Shared outbound wire sink applying secret redaction (`CS-56`), streaming delta redaction,
@@ -402,10 +400,8 @@ impl OutboundWire {
                     turn_id,
                     kind,
                 };
-                if let Some(mut stream) = streams.remove(&key) {
-                    let tail_bytes = stream.redactor.finish();
-                    stream.utf8_tail.extend_from_slice(&tail_bytes);
-                    let remaining = String::from_utf8_lossy(&stream.utf8_tail).into_owned();
+                if let Some(stream) = streams.remove(&key) {
+                    let remaining = stream.redactor.finish();
                     if !remaining.is_empty() {
                         out.push((kind, stream.run_id, remaining));
                     }
@@ -450,10 +446,8 @@ impl OutboundWire {
                 .collect();
             let mut out = Vec::with_capacity(matching_keys.len());
             for key in matching_keys {
-                if let Some(mut stream) = streams.remove(&key) {
-                    let tail_bytes = stream.redactor.finish();
-                    stream.utf8_tail.extend_from_slice(&tail_bytes);
-                    let remaining = String::from_utf8_lossy(&stream.utf8_tail).into_owned();
+                if let Some(stream) = streams.remove(&key) {
+                    let remaining = stream.redactor.finish();
                     if !remaining.is_empty() {
                         out.push((key, stream.run_id, remaining));
                     }
@@ -495,9 +489,6 @@ impl OutboundWire {
         let Some(fresh_redactor) = self.redactor.fork_streaming() else {
             return Ok(Some(RPC_REDACTION_SENTINEL.to_owned()));
         };
-        if fresh_redactor.max_holdback_bytes() == 0 {
-            return Ok(Some(chunk.to_owned()));
-        }
         let key = DeltaStreamKey {
             session_id,
             turn_id,
@@ -510,19 +501,13 @@ impl OutboundWire {
             )));
         }
         let entry = streams.entry(key).or_insert_with(|| ActiveDeltaStream {
-            redactor: fresh_redactor,
+            redactor: StreamingDeltaRedactor::new(fresh_redactor),
             run_id,
-            utf8_tail: Vec::new(),
         });
         if entry.run_id.is_none() {
             entry.run_id = run_id;
         }
-        let safe_bytes = entry.redactor.push_chunk(chunk.as_bytes());
-        if safe_bytes.is_empty() {
-            return Ok(None);
-        }
-        entry.utf8_tail.extend_from_slice(&safe_bytes);
-        let emitted = take_valid_utf8_prefix(&mut entry.utf8_tail);
+        let emitted = entry.redactor.push_chunk(chunk);
         if emitted.is_empty() {
             Ok(None)
         } else {
@@ -645,37 +630,12 @@ impl ReverseRpcTransport for OutboundWire {
     }
 }
 
-fn take_valid_utf8_prefix(buf: &mut Vec<u8>) -> String {
-    match std::str::from_utf8(buf) {
-        Ok(valid) => {
-            let text = valid.to_owned();
-            buf.clear();
-            text
-        }
-        Err(error) => {
-            let valid_up_to = error.valid_up_to();
-            if error.error_len().is_none() {
-                let prefix = buf
-                    .get(..valid_up_to)
-                    .and_then(|slice| std::str::from_utf8(slice).ok())
-                    .unwrap_or_default()
-                    .to_owned();
-                buf.drain(..valid_up_to);
-                prefix
-            } else {
-                let text = String::from_utf8_lossy(buf).into_owned();
-                buf.clear();
-                text
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tokio::io::BufReader;
 
     use super::*;
+    use crate::redaction::take_valid_utf8_prefix;
 
     #[tokio::test]
     async fn bounded_line_reader_rejects_oversized_and_non_utf8_lines_across_buffer_sizes() {
