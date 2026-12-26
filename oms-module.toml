@@ -1,0 +1,21 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/frontend-rpc"
+publisher_id = "pub-oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Headless JSON-line embedding RPC frontend with reverse host tool/URI callbacks, fail-closed R16 permission gate, and streaming secret redaction (OMS v2 Slot 6, RFC-0001 v5)"
+
+[[interfaces]]
+slot = "frontend"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "fail_closed_permission_gate",
+    "headless_jsonl_rpc",
+    "reverse_host_tools",
+    "reverse_host_uris",
+    "streaming_secret_redaction",
+]
