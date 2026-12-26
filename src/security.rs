@@ -27,10 +27,7 @@ use oms_sdk::{Clock, SdkError, SystemClock, TrustedApprovalChannel};
 use tokio::sync::oneshot;
 
 use crate::{
-    error::{
-        DEFAULT_APPROVAL_TIMEOUT, DEFAULT_DIALOG_TIMEOUT, MAX_PENDING_APPROVALS,
-        MAX_PENDING_DIALOGS, RpcError,
-    },
+    error::{DEFAULT_DIALOG_TIMEOUT, MAX_PENDING_APPROVALS, MAX_PENDING_DIALOGS, RpcError},
     ids::{RpcApprovalId, RpcDialogId},
     protocol::{
         DialogRequestEvent, PermissionRequestEvent, RpcDialogKind, RpcDialogResponse,
@@ -53,8 +50,9 @@ pub trait RpcEventEmitter: Send + Sync {
 /// Fail-closed security policy governing [`RpcPermissionGate`] (`R16`).
 #[derive(Debug, Clone)]
 pub struct RpcPermissionPolicy {
-    /// Maximum duration to wait for `permission.respond` before failing closed to `Denied`.
-    pub timeout: Duration,
+    /// Longest wait for `permission.respond` before failing closed to `Denied`. `None` (default)
+    /// waits until the client answers, aborts the turn, or disconnects.
+    pub timeout: Option<Duration>,
     /// When `true` (default), `ApprovalSeverity::Critical` requests fail closed immediately.
     pub block_critical_severity: bool,
     /// When `true` (default), high-risk destructive operations (`SecretUse`, networked
@@ -69,7 +67,7 @@ pub struct RpcPermissionPolicy {
 impl Default for RpcPermissionPolicy {
     fn default() -> Self {
         Self {
-            timeout: DEFAULT_APPROVAL_TIMEOUT,
+            timeout: None,
             block_critical_severity: true,
             block_high_risk_destructive: true,
             scope_for_allow_always: None,
@@ -458,16 +456,20 @@ impl TrustedApprovalChannel for RpcPermissionGate {
             });
         }
 
-        // 5. Await operator `permission.respond` within bounded timeout; any failure fails closed.
-        match tokio::time::timeout(self.policy.timeout, rx).await {
-            Ok(Ok(outcome)) => Ok(self.evaluate_outcome(&req, &offered, outcome)),
-            Ok(Err(_)) => Ok(ApprovalDecision::Denied {
+        // 5. Await operator `permission.respond`; any failure fails closed.
+        let answer = match self.policy.timeout {
+            Some(limit) => tokio::time::timeout(limit, rx).await.ok(),
+            None => Some(rx.await),
+        };
+        match answer {
+            Some(Ok(outcome)) => Ok(self.evaluate_outcome(&req, &offered, outcome)),
+            Some(Err(_)) => Ok(ApprovalDecision::Denied {
                 reason: "RPC permission request channel closed before response (fail-closed)"
                     .to_owned(),
                 hard_denial: false,
                 decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
-            Err(_) => Ok(ApprovalDecision::Denied {
+            None => Ok(ApprovalDecision::Denied {
                 reason: "RPC permission request timed out (fail-closed)".to_owned(),
                 hard_denial: false,
                 decided_at_unix_ms: self.clock.now_unix_ms(),
@@ -712,6 +714,29 @@ mod tests {
             },
             speculation_class,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn default_gate_accepts_an_answer_after_ten_minutes() {
+        let gate = RpcPermissionGate::new(Arc::new(NoopEmitter), RpcPermissionPolicy::default());
+        let request = make_request(ApprovalSeverity::Medium, Vec::new(), SpeculationClass::None);
+        let approval_id = RpcApprovalId::new(request.approval_id.clone()).unwrap();
+
+        let (decision, ()) = tokio::join!(gate.request_approval(request), async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            gate.respond(
+                &approval_id,
+                RpcPermissionOutcome::Selected {
+                    option_id: "allow_once".to_owned(),
+                },
+            )
+            .unwrap();
+        });
+
+        assert!(matches!(
+            decision.unwrap(),
+            ApprovalDecision::ApprovedOnce { .. }
+        ));
     }
 
     #[test]

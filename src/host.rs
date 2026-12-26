@@ -25,13 +25,13 @@ use crate::{
         NotesClearResult, NotesListParams, NotesListResult, NotesPinParams, NotesPinResult,
         NotesRemoveParams, NotesRemoveResult, PresetListParams, PresetListResult, PresetSetParams,
         PresetSetResult, PromptParams, PromptResult, RetryParams, RetryResult, RpcDialogResponse,
-        RpcEventPayload, SessionBranchParams, SessionBranchResult, SessionDeleteParams,
-        SessionDeleteResult, SessionExportParams, SessionExportResult, SessionForkParams,
-        SessionForkResult, SessionInfoParams, SessionInfoResult, SessionLabelParams,
-        SessionLabelResult, SessionListParams, SessionListResult, SessionNewParams,
-        SessionNewResult, SessionPinParams, SessionPinResult, SessionResumeParams,
-        SessionResumeResult, SessionRewindParams, SessionRewindResult, SessionTreeParams,
-        SessionTreeResult, ShakeParams, ShakeResult, SteerParams, SteerResult,
+        RpcEventPayload, RpcServerCapabilities, SessionBranchParams, SessionBranchResult,
+        SessionDeleteParams, SessionDeleteResult, SessionExportParams, SessionExportResult,
+        SessionForkParams, SessionForkResult, SessionInfoParams, SessionInfoResult,
+        SessionLabelParams, SessionLabelResult, SessionListParams, SessionListResult,
+        SessionNewParams, SessionNewResult, SessionPinParams, SessionPinResult,
+        SessionResumeParams, SessionResumeResult, SessionRewindParams, SessionRewindResult,
+        SessionTreeParams, SessionTreeResult, ShakeParams, ShakeResult, SteerParams, SteerResult,
         SubagentCancelParams, SubagentCancelResult, SubagentFocusParams, SubagentFocusResult,
         SubagentListParams, SubagentListResult, TodoClearParams, TodoClearResult, TodoListParams,
         TodoListResult, TodoSetParams, TodoSetResult, TodoUpdateParams, TodoUpdateResult,
@@ -187,6 +187,14 @@ impl RpcContext {
 /// hosts that intentionally omit a capability surface refuse cleanly rather than succeeding.
 #[async_trait]
 pub trait RpcRuntimeHost: Send + Sync {
+    /// What this host does with input from the client, advertised in `rpc.hello`.
+    ///
+    /// The server refuses host tools, host URIs, and prompt attachments with
+    /// [`crate::RpcErrorCode::NotSupported`] unless they are declared here.
+    fn capabilities(&self) -> RpcServerCapabilities {
+        RpcServerCapabilities::default()
+    }
+
     // ------------------------------------------------------------------------
     // Turn control
     // ------------------------------------------------------------------------

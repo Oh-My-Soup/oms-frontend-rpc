@@ -28,11 +28,11 @@ use oms_frontend_rpc::{
     ReverseRpcTransport, RpcApprovalId, RpcAuthLoginMode, RpcContext, RpcDialogKind, RpcError,
     RpcErrorCode, RpcEvent, RpcEventEmitter, RpcEventPayload, RpcFrame, RpcPermissionGate,
     RpcPermissionOutcome, RpcPermissionPolicy, RpcRequest, RpcRequestId, RpcResponse,
-    RpcRuntimeHost, RpcSecretRedactor, RpcServer, RpcServerConfig, SessionBranchParams,
-    SessionExportFormat, SessionExportParams, SessionInfoParams, SessionInfoResult,
-    SessionListParams, SessionNewParams, SessionNewResult, SessionTreeParams, StreamingBehavior,
-    SubagentEvent, SubagentEventKind, SubagentId, TextDeltaEvent, ThinkingDeltaEvent, TurnEndEvent,
-    TurnStartEvent,
+    RpcRuntimeHost, RpcSecretRedactor, RpcServer, RpcServerCapabilities, RpcServerConfig,
+    SessionBranchParams, SessionExportFormat, SessionExportParams, SessionInfoParams,
+    SessionInfoResult, SessionListParams, SessionNewParams, SessionNewResult, SessionTreeParams,
+    StreamingBehavior, SubagentEvent, SubagentEventKind, SubagentId, TextDeltaEvent,
+    ThinkingDeltaEvent, TurnEndEvent, TurnStartEvent,
 };
 use oms_sdk::{Clock, FixedClock, TrustedApprovalChannel};
 use serde::Serialize;
@@ -1093,7 +1093,7 @@ async fn cancelled_pending_futures_release_slots_and_allow_immediate_approval_id
     let gate = Arc::new(RpcPermissionGate::new(
         Arc::clone(&emitter),
         RpcPermissionPolicy {
-            timeout: Duration::from_secs(60),
+            timeout: Some(Duration::from_secs(60)),
             ..RpcPermissionPolicy::default()
         },
     ));
@@ -1466,6 +1466,14 @@ impl FailingHookHost {
 
 #[async_trait]
 impl RpcRuntimeHost for FailingHookHost {
+    fn capabilities(&self) -> RpcServerCapabilities {
+        RpcServerCapabilities {
+            host_tools: true,
+            host_uris: true,
+            ..RpcServerCapabilities::default()
+        }
+    }
+
     async fn on_host_tools_changed(
         &self,
         tools: Vec<HostToolDefinition>,

@@ -107,6 +107,34 @@ async fn flush_completed_turn_deltas(
         .await;
 }
 
+/// Refuse input that the runtime host would accept and then drop.
+fn check_host_support(
+    command: &RpcCommand,
+    method: &str,
+    supported: &RpcServerCapabilities,
+) -> Result<(), RpcError> {
+    let is_supported = match command {
+        RpcCommand::HostToolRegister(_)
+        | RpcCommand::HostToolUnregister(_)
+        | RpcCommand::HostToolList(_) => supported.host_tools,
+        RpcCommand::UriRegister(_) | RpcCommand::UriUnregister(_) | RpcCommand::UriList(_) => {
+            supported.host_uris
+        }
+        RpcCommand::Prompt(params) if !params.attachments.is_empty() && !supported.attachments => {
+            return Err(RpcError::protocol(
+                RpcErrorCode::NotSupported,
+                "`prompt` attachments are not supported by this runtime host",
+            ));
+        }
+        _ => true,
+    };
+
+    if !is_supported {
+        return Err(RpcError::not_supported(method));
+    }
+    Ok(())
+}
+
 impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
     pub(super) async fn dispatch_request(&mut self, request: RpcRequest) -> Result<(), RpcError> {
         let id = request.id.clone();
@@ -131,6 +159,13 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 return Ok(());
             }
         };
+
+        if let Err(error) = check_host_support(&command, &method, &self.host.capabilities()) {
+            self.wire
+                .send_response(RpcResponse::err(id, method, error.to_wire_body()))
+                .await?;
+            return Ok(());
+        }
 
         // Only pure local protocol and reply handlers execute inline on the read loop; every
         // `RpcRuntimeHost` invocation runs in a spawned task so `run_read_loop` remains free to
@@ -689,7 +724,7 @@ impl<H: RpcRuntimeHost + 'static> ServerSession<H> {
                 server_name: "oms-frontend-rpc".to_owned(),
                 server_version: env!("CARGO_PKG_VERSION").to_owned(),
                 max_line_bytes: self.max_line_bytes,
-                capabilities: RpcServerCapabilities::default(),
+                capabilities: self.host.capabilities(),
             }),
         )
     }

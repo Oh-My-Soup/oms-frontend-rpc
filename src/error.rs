@@ -64,9 +64,6 @@ pub const MAX_ACTIVE_DELTA_STREAMS: usize = 256;
 /// Default timeout awaiting a reverse RPC callback response from the embedding host.
 pub const DEFAULT_REVERSE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default timeout awaiting an operator permission response before failing closed (`R16`).
-pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Default timeout awaiting a non-security dialog response before failing closed.
 pub const DEFAULT_DIALOG_TIMEOUT: Duration = Duration::from_secs(60);
 

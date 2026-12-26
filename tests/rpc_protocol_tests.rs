@@ -33,15 +33,15 @@ use oms_frontend_rpc::{
     RpcDialogKind, RpcDialogResponse, RpcError, RpcErrorBody, RpcErrorCode, RpcEvent,
     RpcEventPayload, RpcExecutionMode, RpcFrame, RpcHelloParams, RpcJobInfo, RpcJobStatus,
     RpcPermissionOutcome, RpcPermissionPolicy, RpcRequest, RpcRequestId, RpcResponse,
-    RpcRuntimeHost, RpcSecretRedactor, RpcServer, RpcServerConfig, RpcSubagentInfo,
-    RpcSubagentStatus, RpcTodoItem, RpcTodoStatus, SUPPORTED_INBOUND_METHODS, SessionBranchParams,
-    SessionDeleteParams, SessionExportFormat, SessionExportParams, SessionForkParams,
-    SessionInfoParams, SessionLabelParams, SessionListParams, SessionNewParams, SessionPinParams,
-    SessionResumeParams, SessionRewindParams, SessionTreeParams, ShakeParams, SteerParams,
-    StreamingBehavior, SubagentCancelParams, SubagentEvent, SubagentEventKind, SubagentFocusParams,
-    SubagentId, SubagentListParams, TextDeltaEvent, TodoClearParams, TodoItemId, TodoListParams,
-    TodoSetParams, TodoUpdateParams, ToolEndEvent, ToolProgressEvent, ToolStartEvent, TurnEndEvent,
-    TurnStartEvent, map_engine_event_to_rpc,
+    RpcRuntimeHost, RpcSecretRedactor, RpcServer, RpcServerCapabilities, RpcServerConfig,
+    RpcSubagentInfo, RpcSubagentStatus, RpcTodoItem, RpcTodoStatus, SUPPORTED_INBOUND_METHODS,
+    SessionBranchParams, SessionDeleteParams, SessionExportFormat, SessionExportParams,
+    SessionForkParams, SessionInfoParams, SessionLabelParams, SessionListParams, SessionNewParams,
+    SessionPinParams, SessionResumeParams, SessionRewindParams, SessionTreeParams, ShakeParams,
+    SteerParams, StreamingBehavior, SubagentCancelParams, SubagentEvent, SubagentEventKind,
+    SubagentFocusParams, SubagentId, SubagentListParams, TextDeltaEvent, TodoClearParams,
+    TodoItemId, TodoListParams, TodoSetParams, TodoUpdateParams, ToolEndEvent, ToolProgressEvent,
+    ToolStartEvent, TurnEndEvent, TurnStartEvent, map_engine_event_to_rpc,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -1057,6 +1057,13 @@ struct HostToolCallbackRuntime;
 
 #[async_trait]
 impl RpcRuntimeHost for HostToolCallbackRuntime {
+    fn capabilities(&self) -> RpcServerCapabilities {
+        RpcServerCapabilities {
+            host_tools: true,
+            ..RpcServerCapabilities::default()
+        }
+    }
+
     async fn prompt(
         &self,
         params: PromptParams,
@@ -1269,6 +1276,13 @@ struct HostUriCallbackRuntime;
 
 #[async_trait]
 impl RpcRuntimeHost for HostUriCallbackRuntime {
+    fn capabilities(&self) -> RpcServerCapabilities {
+        RpcServerCapabilities {
+            host_uris: true,
+            ..RpcServerCapabilities::default()
+        }
+    }
+
     async fn prompt(
         &self,
         params: PromptParams,
@@ -1436,6 +1450,13 @@ struct TimeoutHostToolRuntime;
 
 #[async_trait]
 impl RpcRuntimeHost for TimeoutHostToolRuntime {
+    fn capabilities(&self) -> RpcServerCapabilities {
+        RpcServerCapabilities {
+            host_tools: true,
+            ..RpcServerCapabilities::default()
+        }
+    }
+
     async fn prompt(
         &self,
         _params: PromptParams,
@@ -2054,13 +2075,8 @@ async fn graceful_eof_shutdown_drains_pipelined_turns_and_fails_closed_pending_c
         denied_on_eof: Arc::clone(&denied_on_eof),
         prompt_reached_gate: Arc::clone(&reached),
     });
-    let (mut client_b, server_task_b) = RpcTestClient::spawn_server(
-        eof_host,
-        RpcServerConfig::default().with_permission_policy(RpcPermissionPolicy {
-            timeout: Duration::from_secs(60),
-            ..RpcPermissionPolicy::default()
-        }),
-    );
+    let (mut client_b, server_task_b) =
+        RpcTestClient::spawn_server(eof_host, RpcServerConfig::default());
 
     let _prompt_id_b = client_b
         .send_request(
@@ -2431,10 +2447,22 @@ async fn default_runtime_host_methods_fail_closed_with_not_supported() {
         ("jobs.list", json!({})),
         ("auth.status", json!({})),
         ("compact", json!({})),
+        ("host_tool.register", json!({ "tools": [] })),
+        ("uri.register", json!({ "schemes": [] })),
+        (
+            "prompt",
+            json!({ "text": "look", "attachments": [{ "kind": "uri", "uri": "notion://page/1" }] }),
+        ),
     ] {
         let (resp, _) = client.call(method, &params).await;
         assert!(!resp.ok, "`{method}` should fail closed by default");
         assert_eq!(resp.error.unwrap().code, RpcErrorCode::NotSupported);
+    }
+
+    let (hello, _) = client.call("rpc.hello", &json!({})).await;
+    let capabilities = &hello.result.unwrap()["capabilities"];
+    for unsupported in ["host_tools", "host_uris", "attachments"] {
+        assert_eq!(capabilities[unsupported], false, "{unsupported}");
     }
 
     let _ = client.close_input().await;

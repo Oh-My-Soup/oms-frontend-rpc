@@ -53,12 +53,22 @@ pub struct RpcHelloParams {
 }
 
 /// Capabilities advertised by [`crate::RpcServer`] during `rpc.hello`.
+///
+/// Everything that needs the runtime host is `false` by default. The host declares what it uses
+/// in [`crate::RpcRuntimeHost::capabilities`], and the server refuses the rest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each field is one flag in the wire format"
+)]
 pub struct RpcServerCapabilities {
     /// Supports bidirectional `host_tool.register` and `host_tool.invoke` reverse RPCs.
     pub host_tools: bool,
     /// Supports bidirectional `uri.register`, `uri.read`, and `uri.write` reverse RPCs.
     pub host_uris: bool,
+    /// Passes the `attachments` of a `prompt` to the model.
+    #[serde(default)]
+    pub attachments: bool,
     /// Enforces isolated `R16` `permission.request` / `permission.respond` channel.
     pub trusted_permissions: bool,
     /// Additional advertised feature tokens (e.g. `"dialogs"`, `"event_filtering"`, `"secret_redaction"`).
@@ -69,8 +79,9 @@ pub struct RpcServerCapabilities {
 impl Default for RpcServerCapabilities {
     fn default() -> Self {
         Self {
-            host_tools: true,
-            host_uris: true,
+            host_tools: false,
+            host_uris: false,
+            attachments: false,
             trusted_permissions: true,
             features: vec![
                 "dialogs".to_owned(),
